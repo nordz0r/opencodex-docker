@@ -60,6 +60,9 @@ RUN bun update @modelcontextprotocol/sdk
 # Patch proxy-addr to >=2.0.8 (CVE-2026-90711 / GHSA-jqcg-44mw-7w3h).
 RUN bun update proxy-addr
 
+# Patch cross-spawn to >=7.1.0 (CVE-2026-137199 / GHSA-ghv9-86vm-4v8m).
+RUN bun update cross-spawn
+
 # Build the GUI (vite) exactly as upstream's own `build:gui` does.
 RUN cd gui && bun install --frozen-lockfile && bun run build
 
@@ -73,7 +76,12 @@ RUN bun scripts/generate-compatibility-version.ts \
 RUN rm -rf /tmp/opencodex-src/node_modules/@typescript /tmp/opencodex-src/node_modules/typescript
 
 FROM ${BUN_IMAGE} AS runtime
-# Apply Debian security updates to patch base image CVEs (e.g. openssl, util-linux)
+# Apply Debian security updates to patch base image CVEs (e.g. openssl, util-linux).
+# Pin krb5 to the trixie-security fix (DSA-6650-1, 1.21.3-5+deb13u2) and zstd/libzstd1
+# to DSA-6657-1 (1.5.7+dfsg-1+deb13u1). The generic apt-get upgrade already present
+# here can be reused from a stale GHA layer cache and leave the image on unfixed
+# versions; the pins change this instruction and fail-close if the fixed packages
+# are missing. oven/bun:1.4.4 predates both DSAs and does not include the fixes.
 # Install nodejs, npm, zstd, and ca-certificates for coding CLI runtimes
 # (codex, claude, grok, omp)
 RUN apt-get update \
@@ -81,9 +89,14 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
          nodejs \
          npm \
-         zstd \
+         zstd=1.5.7+dfsg-1+deb13u1 \
          curl \
          ca-certificates \
+         libgssapi-krb5-2=1.21.3-5+deb13u2 \
+         libk5crypto3=1.21.3-5+deb13u2 \
+         libkrb5-3=1.21.3-5+deb13u2 \
+         libkrb5support0=1.21.3-5+deb13u2 \
+         libzstd1=1.5.7+dfsg-1+deb13u1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Install official AI coding CLIs into global PATH (always latest releases):
