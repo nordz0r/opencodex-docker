@@ -36,6 +36,8 @@ jobs:
           fi
       - name: Offline latest-release regression
         run: bash test/sync-ocx-skill-latest-release.sh
+      - name: Offline verify-upstream-release regression
+        run: bash test/verify-upstream-release.sh
       - name: Check vendored skill
         continue-on-error: true
         run: bash scripts/sync-ocx-skill.sh --check
