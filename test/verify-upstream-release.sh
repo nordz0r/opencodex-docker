@@ -59,6 +59,11 @@ expect_fail() {
   fi
   sed 's/^/    /' <<< "${out}"
   grep -q "${want}" <<< "${out}" || die "failure message misses '${want}'"
+  # The harness expects plain "error:" output; a workflow annotation here
+  # would spray the CI run with false error markers.
+  if grep -q '::error::' <<< "${out}"; then
+    die "expected plain error output, got a workflow annotation"
+  fi
 }
 
 write_npm_tarball() {
@@ -136,6 +141,7 @@ done
 [ -n "${port}" ] || { cat "${tmp}/server.log" >&2; die "fixture server did not start"; }
 export OCX_VERIFY_FIXTURE_URL_BASE="http://127.0.0.1:${port}"
 export OCX_VERIFY_FIXTURE_ROOT="${srv_root}"
+export OCX_VERIFY_PLAIN_ERRORS=1
 echo "fixture server: ${OCX_VERIFY_FIXTURE_URL_BASE}"
 
 # --- 1: v2.100.22 shape passes ----------------------------------------------

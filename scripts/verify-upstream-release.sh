@@ -47,7 +47,16 @@ fi
 UPSTREAM_GIT="https://github.com/lidge-jun/opencodex.git"
 NPM_TARBALL="https://registry.npmjs.org/@bitkyc08/opencodex/-/opencodex-${VERSION}.tgz"
 
-die() { echo "::error::$*" >&2; exit 1; }
+die() {
+  # The test harness sets OCX_VERIFY_PLAIN_ERRORS=1 so expected-failure
+  # scenarios do not spray ::error:: annotations onto the CI run.
+  if [ "${OCX_VERIFY_PLAIN_ERRORS:-0}" = "1" ]; then
+    echo "error: $*" >&2
+  else
+    echo "::error::$*" >&2
+  fi
+  exit 1
+}
 
 # Test harness (test/verify-upstream-release.sh): redirect every https URL to
 # a loopback fixture server that maps "<host>/<rest>" onto
