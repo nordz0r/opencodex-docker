@@ -8,7 +8,7 @@
 Use these declarations to choose a task, then check its flags and authority before execution.
 Non-mutating probes may still contact providers, consume quota or refresh caches.
 
-Declared capabilities: 50.
+Declared capabilities: 59.
 
 ### `ocx models price`
 
@@ -74,7 +74,7 @@ State-changing: yes. JSON mode: `envelope`.
 
 - Only routed provider/model selectors are supported. At least one option or --reset is required.
 - Context 0 or - and modalities/default effort - clear to null; reasoning efforts - restores inheritance while an empty string stores an empty ladder.
-- --reset clears all four overrides with null and cannot be combined with other settings. A saved-but-catalog-refresh-failed receipt must not be mistaken for an unsaved change.
+- --reset clears every override (including the API-only responsesCustomTools) with null and cannot be combined with other settings. A saved-but-catalog-refresh-failed receipt must not be mistaken for an unsaved change.
 
 ### `ocx provider list`
 
@@ -129,6 +129,67 @@ State-changing: yes. JSON mode: `payload`.
 | `--json` | boolean | Emit the keychain status or result as JSON. |
 
 - status reads by provider name; store/restore POST {name,action}. These move an existing secret between config and OS keychain; keep credential material out of transcripts.
+
+### `ocx batch submit`
+
+Usage: `ocx batch submit --model MODEL --prompt TEXT [--file FILE ...] [--dry-run] [--json]`
+
+Submit independent text requests to the official OpenAI Batch API (opt-in; refuses agent-driven runs).
+
+State-changing: yes. JSON mode: `envelope`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--model` | string | Native Batch-capable OpenAI model. |
+| `--prompt` | string | Shared instruction. |
+| `--file` | string | Explicit UTF-8 file; repeat for independent items. |
+| `--dry-run` | boolean | Preview without credentials or upload. |
+| `--json` | boolean | Print machine-readable results. |
+
+### `ocx batch list`
+
+Usage: `ocx batch list [--after BATCH_ID] [--json]`
+
+Find OpenCodex batches in the same API project.
+
+State-changing: no. JSON mode: `envelope`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--after` | string | Cursor from the previous page. |
+| `--json` | boolean | Print machine-readable results. |
+
+### `ocx batch status`
+
+Usage: `ocx batch status BATCH_ID [--json]`
+
+Read job state and request counts.
+
+State-changing: no. JSON mode: `envelope`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Print machine-readable results. |
+
+### `ocx batch results`
+
+Usage: `ocx batch results BATCH_ID [--json]`
+
+Read output and errors by input ID.
+
+State-changing: no. JSON mode: `envelope`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Print machine-readable results. |
 
 ### `ocx provider add`
 
@@ -302,6 +363,22 @@ State-changing: no. JSON mode: `payload`.
 | `--json` | boolean | Emit the quota report. |
 
 - Reads quota observations without changing operator settings. Cache misses may probe upstream even without --refresh; --refresh bypasses the cache and updates observations. This GET is not the POST account-refresh operation.
+
+### `ocx provider daybreak-models`
+
+Usage: `ocx provider daybreak-models [--json]`
+
+List concrete models confirmed for Daybreak Blue by eligible Codex login accounts.
+
+State-changing: no. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/providers/daybreak-models` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the confirmed model IDs as JSON. |
 
 ### `ocx provider presets`
 
@@ -616,7 +693,7 @@ State-changing: yes. JSON mode: `payload`.
 
 ### `ocx models new-policy`
 
-Usage: `ocx models new-policy [on|off] [--provider <name>] [--json]`
+Usage: `ocx models new-policy [on|off|admit] [--provider <name>] [--json]`
 
 Read or set the policy for newly discovered models.
 
@@ -632,7 +709,7 @@ State-changing: yes. JSON mode: `payload`.
 | `--provider` | string | Scope the read/write to a provider; omitted means global. |
 | `--json` | boolean | Emit the policy view or receipt. |
 
-- No state operand means read only. Only on/off writes exist; no inherit/clear operand is implemented.
+- No state operand means read only. Writes on, off or admit; admit appends new arrivals to a provider's custom selectedModels and never widens a preset-derived selection. No inherit/clear operand is implemented.
 
 ### `ocx models new-arrivals`
 
@@ -649,6 +726,24 @@ State-changing: no. JSON mode: `payload`.
 | Flag | Value | Meaning |
 |---|---|---|
 | `--json` | boolean | Emit recentArrivals grouped by provider. |
+
+### `ocx models discover`
+
+Usage: `ocx models discover <provider> [--json]`
+
+Re-fetch one provider's live model list now and report new arrivals.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| POST | `/api/model-discovery/refresh` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit discovery status, newArrivals and recentArrivals. |
+
+- Refreshes one provider's model list. New models follow the configured new-model policy. If discovery is already running for that provider, the route returns HTTP 409 (`discovery_in_progress`). During cooldown it returns the recorded failure. Providers with liveModels off report applicable:false.
 
 ### `ocx models context status`
 
@@ -738,7 +833,7 @@ State-changing: no. JSON mode: `payload`.
 
 ### `ocx models shadow set`
 
-Usage: `ocx models shadow set [model|-] [--enabled <on|off>] [--json]`
+Usage: `ocx models shadow set [model|-] [--enabled <on|off>] [--follow-conversation <provider=model,...|off>] [--json]`
 
 Set the shadow-call model or enabled state.
 
@@ -751,9 +846,11 @@ State-changing: yes. JSON mode: `payload`.
 | Flag | Value | Meaning |
 |---|---|---|
 | `--enabled` | string | on or off; takes a value. |
+| `--follow-conversation` | string | provider=model pairs, or off; takes a value. |
 | `--json` | boolean | Emit the settings receipt. |
 
-- At least a model or --enabled is required; - clears the model with an empty string. Enabling shadow calls can cause subsequent inference calls.
+- At least a model, --enabled or --follow-conversation is required; - clears the model with an empty string. Enabling shadow calls can cause subsequent inference calls.
+- --follow-conversation sends a helper call to the model mapped to the provider of its conversation's last ordinary turn; unknown conversations keep the fixed model.
 
 ### `ocx models auto-review status`
 
@@ -860,6 +957,56 @@ State-changing: yes. JSON mode: `payload`.
 |---|---|---|
 | `--provider` | string | Limit the toggle to one provider. |
 | `--json` | boolean | Emit the alias settings receipt. |
+
+### `ocx alias template set`
+
+Usage: `ocx alias template set <provider> <template> [--json]`
+
+Set a provider's opt-in alias template for models without an alias.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| PUT | `/api/providers/{provider}/alias-template` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the receipt with the generated and skipped preview. |
+
+- Only the literal {providerAlias} and {modelBasename} placeholders are allowed, and {modelBasename} is required. Aliases are derived when models resolve and never written to config. Manual and built-in aliases win; a generated name that collides with anything already claimed is skipped, never renamed.
+
+### `ocx alias template rm`
+
+Usage: `ocx alias template rm <provider> [--json]`
+
+Remove a provider's alias template; its generated aliases disappear at once.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| PUT | `/api/providers/{provider}/alias-template` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the receipt. |
+
+### `ocx alias template show`
+
+Usage: `ocx alias template show [<provider>] [--json]`
+
+Read configured alias templates.
+
+State-changing: no. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/aliases` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the template map, or one provider's template. |
 
 ### `ocx provider pacing`
 
