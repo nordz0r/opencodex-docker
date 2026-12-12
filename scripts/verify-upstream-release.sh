@@ -87,19 +87,25 @@ fi
 # Verify the tarball's native/ocx-child/SHA256SUMS against the GitHub release
 # of the same version. The manifest is publish-time (never in the tag) and is
 # the runtime trust anchor for ocx-child cache-fill, so it is cross-checked,
-# not skipped: the manifest must name exactly the ocx-child binaries published
-# in that release, and every listed digest must equal the digest in the
-# release's own ocx-child-*.sha256 asset (fetched like upstream's cache-fill
-# fetches them). Anything else fail-closes.
-verify_child_manifest() {
-  # $1 = tarball manifest path, $2 = release assets JSON path, $3 = scratch dir
-  local manifest="$1" assets="$2" scratch="$3"
-  [ -s "${manifest}" ] || die "npm tarball native/ocx-child/SHA256SUMS is empty"
-  [ -s "${assets}" ] || die "cannot read release assets for v${VERSION}"
+# not skipped: the manifest must name exactly the ocx-child builds the runtime
+# fills, and every listed digest must equal the release's own
+# ocx-child-*.sha256 asset and the SHA-256 of the downloaded binary (fetched
+# like upstream's cache-fill fetches them). Anything else fail-closes.
+# The ocx-child builds upstream's runtime fills from (CHILD_CACHE_ARTIFACT_FILES
+# in src/link/child-binary-cache-fill.mjs). Fixed here instead of listed via
+# api.github.com: unauthenticated API calls from shared runners hit 403 rate
+# limits, and a new platform must fail closed until reviewed anyway.
+CHILD_ARTIFACTS="ocx-child-darwin-arm64 ocx-child-darwin-x64 ocx-child-linux-arm64 ocx-child-linux-x64 ocx-child-windows-x64.exe"
 
-  # Names listed in the manifest ...
+verify_child_manifest() {
+  # $1 = tarball manifest path, $2 = scratch dir
+  local manifest="$1" scratch="$2"
+  [ -s "${manifest}" ] || die "npm tarball native/ocx-child/SHA256SUMS is empty"
+
+  # Names listed in the manifest: exactly "<sha256>  <name>" per line, like the
+  # runtime parser (trailing junk would make the runtime drop the entry) ...
   total_lines="$(grep -c . "${manifest}" || true)"
-  awk '$1 ~ /^[0-9a-f]{64}$/ && $2 ~ /^[^[:space:]\/\\]+$/ { print $2 }' "${manifest}" | LC_ALL=C sort > "${scratch}/manifest-names.txt"
+  awk 'NF == 2 && $1 ~ /^[0-9a-f]{64}$/ && $2 ~ /^[^[:space:]\/\\]+$/ { print $2 }' "${manifest}" | LC_ALL=C sort > "${scratch}/manifest-names.txt"
   if [ ! -s "${scratch}/manifest-names.txt" ]; then
     die "npm tarball native/ocx-child/SHA256SUMS has no valid '<sha256>  <name>' lines"
   fi
@@ -110,26 +116,31 @@ verify_child_manifest() {
     || [ -n "$(sort "${scratch}/manifest-names.txt" | uniq -d)" ]; then
     die "npm tarball native/ocx-child/SHA256SUMS has malformed or duplicate lines"
   fi
-  # ... must be exactly the ocx-child binaries the release publishes.
-  node -p "JSON.parse(require('fs').readFileSync('${assets}','utf8')).map(a=>a.name).filter(n=>n.startsWith('ocx-child-')&&!n.endsWith('.sha256')).sort().join('\n')" > "${scratch}/release-names.txt" \
-    || die "cannot parse release assets for v${VERSION}"
+  # ... must be exactly the ocx-child builds the runtime fills.
+  printf '%s\n' ${CHILD_ARTIFACTS} | LC_ALL=C sort > "${scratch}/release-names.txt"
   if ! cmp -s "${scratch}/manifest-names.txt" "${scratch}/release-names.txt"; then
     die "native/ocx-child/SHA256SUMS names $(tr '\n' ' ' < "${scratch}/manifest-names.txt"); release v${VERSION} publishes $(tr '\n' ' ' < "${scratch}/release-names.txt")"
   fi
-  # Every listed digest must equal the release's own .sha256 record.
-  local bad=""
+  # Every listed digest must equal both the release's .sha256 record and the
+  # SHA-256 of the binary bytes the runtime will download.
+  local bad="" base="https://github.com/lidge-jun/opencodex/releases/download/v${VERSION}"
   while IFS= read -r name; do
     digest="$(awk -v n="${name}" '$2 == n { print $1 }' "${manifest}")"
-    rel_sum="$(curl -fsSL "https://github.com/lidge-jun/opencodex/releases/download/v${VERSION}/${name}.sha256" | awk 'NR==1 { print $1 }')" \
+    rel_sum="$(curl -fsSL "${base}/${name}.sha256" | awk 'NR==1 { print $1 }')" \
       || { bad="${bad} ${name}(sha256 asset unreadable)"; continue; }
     if ! printf '%s' "${rel_sum}" | grep -Eq '^[0-9a-f]{64}$'; then
       bad="${bad} ${name}(sha256 asset malformed)"
       continue
     fi
-    [ "${rel_sum}" = "${digest}" ] || bad="${bad} ${name}(digest mismatch)"
+    [ "${rel_sum}" = "${digest}" ] || { bad="${bad} ${name}(digest mismatch)"; continue; }
+    curl -fsSL -o "${scratch}/child.bin" "${base}/${name}" \
+      || { bad="${bad} ${name}(binary unreadable)"; continue; }
+    [ "$(sha256sum "${scratch}/child.bin" | awk '{print $1}')" = "${digest}" ] \
+      || bad="${bad} ${name}(binary digest mismatch)"
   done < "${scratch}/manifest-names.txt"
+  rm -f "${scratch}/child.bin"
   [ -z "${bad}" ] || die "native/ocx-child/SHA256SUMS does not match release v${VERSION}:${bad}"
-  echo "ocx-child manifest verified against $(wc -l < "${scratch}/manifest-names.txt") release assets"
+  echo "ocx-child manifest verified against $(wc -l < "${scratch}/manifest-names.txt") release binaries"
 }
 
 # The tag must exist and resolve to exactly the pinned commit.
@@ -205,19 +216,16 @@ done < <(tar -tzf "${tmp}/npm.tgz" | awk '$0 !~ /\/$/ {sub(/^package\//, ""); pr
 [ -z "${bad}" ] || die "npm tarball ${VERSION} is not the tag v${VERSION}:${bad}"
 
 # The publish-time ocx-child manifest is checked against the release it came
-# from: presence in the tarball, exact asset set, and per-asset digests.
-assets_tmp="${tmp}/release-assets.json"
-curl -fsSL -o "${assets_tmp}" "https://api.github.com/repos/lidge-jun/opencodex/releases/tags/v${VERSION}" \
-  || die "cannot read GitHub release metadata for v${VERSION}"
-node -p "JSON.stringify((JSON.parse(require('fs').readFileSync('${assets_tmp}','utf8')).assets||[]).map(a=>({name:a.name})))" > "${assets_tmp}.names" \
-  || die "cannot parse release assets for v${VERSION}"
+# from: presence in the tarball, exact build set, and per-binary digests.
 if [ -n "${child_manifest}" ]; then
-  verify_child_manifest "${child_manifest}" "${assets_tmp}.names" "${tmp}"
+  verify_child_manifest "${child_manifest}" "${tmp}"
 else
   # The release publishes ocx-child builds but the tarball ships no manifest:
   # the runtime would refuse every cache-fill, so fail-closed.
-  has_child_assets="$(node -p "JSON.parse(require('fs').readFileSync('${assets_tmp}.names','utf8')).some(a=>a.name.startsWith('ocx-child-')&&!a.name.endsWith('.sha256')) ? 1 : 0")"
-  [ "${has_child_assets}" = "0" ] || die "release v${VERSION} publishes ocx-child assets but the npm tarball ships no native/ocx-child/SHA256SUMS"
+  first_child="${CHILD_ARTIFACTS%% *}"
+  if curl -fsSL -o /dev/null "https://github.com/lidge-jun/opencodex/releases/download/v${VERSION}/${first_child}.sha256" 2>/dev/null; then
+    die "release v${VERSION} publishes ocx-child assets but the npm tarball ships no native/ocx-child/SHA256SUMS"
+  fi
 fi
 
 # npm stamps package.json with gitHead at publish time; when present it MUST
