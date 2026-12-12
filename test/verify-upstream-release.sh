@@ -10,8 +10,9 @@
 #      native/ocx-child/SHA256SUMS) passes when every manifest digest equals
 #      the release's ocx-child-*.sha256 asset.
 #   2. Fail-closed: tampered digest, swapped digests, extra manifest entry,
-#      missing manifest while the release ships ocx-child assets, and an
-#      unrelated tarball-only file (generic-ignore guard).
+#      trailing junk on a manifest line, a binary whose bytes differ from its
+#      .sha256 record, missing manifest while the release ships ocx-child
+#      assets, and an unrelated tarball-only file (generic-ignore guard).
 #   3. Legacy shape without ocx-child assets keeps passing.
 set -euo pipefail
 
@@ -29,13 +30,11 @@ NPM_TGZ="${srv_root}/@bitkyc08/opencodex/-/opencodex-${VERSION}.tgz"
 TAG_PKG="${srv_root}/lidge-jun/opencodex/v${VERSION}/package.json"
 TAG_TGZ="${srv_root}/lidge-jun/opencodex/tar.gz/refs/tags/v${VERSION}"
 RELEASE_DL="${srv_root}/lidge-jun/opencodex/releases/download/v${VERSION}"
-RELEASE_JSON="${srv_root}/repos/lidge-jun/opencodex/releases/tags/v${VERSION}"
 TAG_SHA_FIXTURE="${srv_root}/fixture/tag-sha.txt"
 trap 'kill "${server_pid:-}" 2>/dev/null || true; rm -rf "${tmp}"' EXIT
 
 mkdir -p "$(dirname "${NPM_TGZ}")" "$(dirname "${TAG_PKG}")" \
-         "$(dirname "${TAG_TGZ}")" "${RELEASE_DL}" "$(dirname "${RELEASE_JSON}")" \
-         "$(dirname "${TAG_SHA_FIXTURE}")"
+         "$(dirname "${TAG_TGZ}")" "${RELEASE_DL}" "$(dirname "${TAG_SHA_FIXTURE}")"
 
 die() { echo "FAIL: $*" >&2; exit 1; }
 
@@ -103,29 +102,20 @@ write_tag_tree() {
   cp "${stage}/opencodex-${VERSION}/package.json" "${TAG_PKG}"
 }
 
-write_release_json() {
-  # $1.. = ocx-child asset names to publish
-  local entries="" name
-  for name in "$@"; do
-    entries+="$(printf '{"name":"%s"},' "${name}")"
-  done
-  printf '{"assets":[%s]}' "${entries%,}" > "${RELEASE_JSON}"
-}
-
 # Shared fixture data: five ocx-child artifacts with known digests, a release
 # publishing them plus their .sha256 records, and a tag cut without a bump.
 good_sums="${tmp}/good.sums"
 : > "${good_sums}"
 declare -A DIGEST=()
 for n in ${ASSETS}; do
-  printf 'bytes-of-%s\n' "${n}" > "${RELEASE_DL}/${n}.sha256.bin"
-  local_digest="$(sha256sum "${RELEASE_DL}/${n}.sha256.bin" | awk '{print $1}')"
+  # The binary itself, served at its real release asset name.
+  printf 'bytes-of-%s\n' "${n}" > "${RELEASE_DL}/${n}"
+  local_digest="$(sha256sum "${RELEASE_DL}/${n}" | awk '{print $1}')"
   DIGEST["${n}"]="${local_digest}"
   # The release's .sha256 record names the artifact, like upstream's records.
   printf '%s  %s\n' "${local_digest}" "${n}" > "${RELEASE_DL}/${n}.sha256"
   printf '%s  %s\n' "${local_digest}" "${n}" >> "${good_sums}"
 done
-write_release_json ${ASSETS}
 write_tag_tree "2.100.0"
 printf '%s\n' "${COMMIT}" > "${TAG_SHA_FIXTURE}"
 
@@ -179,6 +169,21 @@ extra="$(cat "${good_sums}"; printf '9999999999999999999999999999999999999999999
 write_npm_tarball "${VERSION}" "${COMMIT}" "${extra}"
 expect_fail "extra manifest entry" "release v${VERSION} publishes" "${VERSION}" "${COMMIT}"
 
+# --- 4b: trailing junk on a line the runtime would drop ----------------------
+
+junk="$(sed '1s/$/  trailing/' "${good_sums}")"
+write_npm_tarball "${VERSION}" "${COMMIT}" "${junk}"
+expect_fail "trailing junk on a manifest line" "malformed or duplicate" "${VERSION}" "${COMMIT}"
+
+# --- 4c: binary bytes differ from manifest and .sha256 record ----------------
+
+victim="${ASSETS%% *}"
+cp "${RELEASE_DL}/${victim}" "${tmp}/victim.bak"
+printf 'tampered\n' > "${RELEASE_DL}/${victim}"
+write_npm_tarball "${VERSION}" "${COMMIT}" "$(cat "${good_sums}")"
+expect_fail "binary differs from its digest" "binary digest mismatch" "${VERSION}" "${COMMIT}"
+cp "${tmp}/victim.bak" "${RELEASE_DL}/${victim}"
+
 # --- 5: no manifest in tarball while the release ships ocx-child assets ------
 
 write_npm_tarball "${VERSION}" "${COMMIT}" ""
@@ -197,7 +202,7 @@ expect_fail "unrelated tarball-only file" "missing from tag" "${VERSION}" "${COM
 
 # --- 7: legacy shape (no ocx-child assets at all, pre-v2.100.19) passes ------
 
-printf '{"assets":[]}' > "${RELEASE_JSON}"
+rm -f "${RELEASE_DL}"/ocx-child-*
 write_npm_tarball "${VERSION}" "${COMMIT}" ""
 expect_ok "legacy shape without ocx-child assets" "${VERSION}" "${COMMIT}"
 
