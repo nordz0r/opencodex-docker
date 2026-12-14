@@ -54,6 +54,9 @@ jobs:
           case "${version}" in
             *[!0-9.]*) echo "::error::non-stable version refused: ${version}"; exit 1 ;;
           esac
+          # Publish the version before the checks that can fail, so a failure
+          # below still names it in the tracking issue instead of "vunknown".
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
           # Resolve the tag to its immutable commit SHA (peeled if annotated)
           sha="$(git ls-remote https://github.com/lidge-jun/opencodex.git "refs/tags/v${version}^{}" | awk '{print $1}')"
           if [ -z "${sha}" ]; then
@@ -68,10 +71,7 @@ jobs:
           # proving npm-tarball ↔ tag equivalence instead of trusting the
           # version string inside the tag.
           bash scripts/verify-upstream-release.sh "${version}" "${sha}"
-          {
-            echo "version=${version}"
-            echo "commit=${sha}"
-          } >> "$GITHUB_OUTPUT"
+          echo "commit=${sha}" >> "$GITHUB_OUTPUT"
           echo "target: v${version} @ ${sha}"
       - name: Report vendored skill drift (non-blocking)
         continue-on-error: true
@@ -150,18 +150,29 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          VERSION: ${{ needs.detect.outputs.version }}
+          VERSION: ${{ needs.detect.outputs.version || inputs.version }}
+          DETECT_RESULT: ${{ needs.detect.result }}
         with:
           script: |
-            const title = `Upstream build failed: v${process.env.VERSION || 'unknown'}`;
+            const version = (process.env.VERSION || '').trim();
+            const label = version ? `v${version}` : 'version unresolved';
+            const title = `Upstream build failed: ${label}`;
+            const failedJob = process.env.DETECT_RESULT === 'failure'
+              ? 'Detect & verify new upstream version'
+              : 'Build & publish';
             const body = [
-              `Daily check-upstream run failed.`,
+              `check-upstream run failed.`,
               ``,
               `| Field | Value |`,
               `|---|---|`,
-              `| Target version | \`${process.env.VERSION || 'unresolved'}\` |`,
+              `| Target version | \`${version || 'unresolved'}\` |`,
+              `| Failed job | ${failedJob} |`,
               `| Workflow run | ${process.env.RUN_URL} |`,
               `| Date | ${new Date().toISOString()} |`,
+              ...(version ? [] : [
+                ``,
+                `The target version was not resolved: the run failed before the version was known (npm dist-tag lookup or version input). See the run log.`,
+              ]),
             ].join('\n');
             // one issue only: reuse an existing open one if present
             const issues = await github.rest.issues.listForRepo({
@@ -171,7 +182,7 @@ jobs:
             if (issues.data.length > 0) {
               await github.rest.issues.update({
                 owner: context.repo.owner, repo: context.repo.repo,
-                issue_number: issues.data[0].number, body,
+                issue_number: issues.data[0].number, title, body,
               });
               core.info(`updated issue #${issues.data[0].number}`);
             } else {
