@@ -118,11 +118,26 @@ RUN cd /opt/omp \
     && ln -sf /opt/omp/node_modules/.bin/omp /usr/local/bin/omp \
     && rm -rf /root/.npm
 
+# grok's postinstall runs npm config get for its registry with a 5 s timeout.
+# On slow linux/arm64 under qemu that npm can outlive the timeout and write a
+# debug log into /root/.npm/_logs while rm walks the directory, so a single
+# rm -rf fails with "Directory not empty". Retry until the cache is gone
+# (bounded), then fail closed.
 # Global CLIs (codex, claude, grok) keep their npm -g install.
 RUN npm install -g @openai/codex@latest @anthropic-ai/claude-code@latest \
     && GROK_VERSION="$(npm view '@xai-official/grok@>=1.0.0 <2.0.0' version --json | grep -oE '\"[0-9]+\.[0-9]+\.[0-9]+\"' | tail -1 | tr -d '\"')" \
     && GROK_HOME=/home/bun/.grok npm install -g "@xai-official/grok@${GROK_VERSION}" \
-    && rm -rf /root/.npm /home/bun/.npm \
+    && rm_npm_cache() { \
+         n=0; \
+         while :; do \
+           rm -rf /root/.npm /home/bun/.npm 2>/dev/null || true; \
+           if [ ! -e /root/.npm ] && [ ! -e /home/bun/.npm ]; then return 0; fi; \
+           n=$((n + 1)); \
+           if [ "$n" -ge 10 ]; then rm -rf /root/.npm /home/bun/.npm; return 1; fi; \
+           sleep 1; \
+         done; \
+       } \
+    && rm_npm_cache \
     && chmod -R a+rX /home/bun/.grok \
     && ln -sf /home/bun/.grok/bin/grok /usr/local/bin/grok \
     && ln -sf /usr/local/bin/grok /usr/local/bin/agent \
