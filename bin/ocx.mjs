@@ -1011,27 +1011,53 @@ function requestContext(opts = {}) {
 async function hubJson(hub, endpoint, token, source, anthropic = true) {
   const headers = { Authorization: `Bearer ${token}`, 'x-opencodex-api-key': token, Accept: 'application/json' };
   if (anthropic) headers['anthropic-version'] = '2023-06-01';
-  // The timeout covers the body too. A large catalog may still be in flight
-  // long after the hub has returned a successful status and headers.
-  const timeout = endpoint === '/v1/catalog' ? 45_000 : 15_000;
+  const catalog = endpoint === '/v1/catalog';
+  const timeout = catalog ? 45_000 : 15_000;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const signal = AbortSignal.timeout(timeout);
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timer = setTimeout(() => controller.abort(), timeout);
+    const started = Date.now();
+    let received = 0;
+    let lastProgress = started;
     let res;
     let body;
     try {
       res = await fetch(`${hub}${endpoint}`, { headers, redirect: 'error', signal });
-      if (res.ok) body = await res.text();
+      if (res.ok && catalog && res.body) {
+        // A slow but active download can take longer than the idle timeout.
+        timer.refresh();
+        const chunks = [];
+        for await (const chunk of res.body) {
+          if (!chunk.byteLength) continue;
+          timer.refresh();
+          received += chunk.byteLength;
+          // Match OpenCodex's MAX_REMOTE_CATALOG_BYTES after decompression.
+          if (received > 256 * 1024 * 1024) die('Hub /v1/catalog: каталог превышает 256 МиБ');
+          chunks.push(chunk);
+          const now = Date.now();
+          if (process.stderr.isTTY && now - lastProgress >= 10_000) {
+            process.stderr.write(`Каталог · получено ${Math.ceil(received / 1024)} КБ за ${Math.floor((now - started) / 1000)} с\n`);
+            lastProgress = now;
+          }
+        }
+        body = Buffer.concat(chunks, received).toString('utf8').replace(/^\uFEFF/, '');
+      } else if (res.ok) body = await res.text();
     } catch (error) {
+      if (error instanceof Fatal) throw error;
       const code = error.cause?.code;
       const timedOut = signal.aborted || error.name === 'TimeoutError';
       const transient = timedOut || res || ['ECONNRESET', 'ETIMEDOUT', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT'].includes(code);
-      const reason = timedOut ? `тайм-аут ${timeout / 1000} с`
+      const reason = timedOut && catalog ? `нет данных ${timeout / 1000} с, получено ${received} байт`
+        : timedOut ? `тайм-аут ${timeout / 1000} с`
         : res ? 'загрузка ответа прервана' : 'ошибка подключения или перенаправление';
       if (!attempt && transient) {
         process.stderr.write(`Hub ${endpoint}: ${reason}. Повторяю запрос.\n`);
         continue;
       }
       die(`Hub ${endpoint}: ${reason}. Хаб: ${hub}`);
+    } finally {
+      clearTimeout(timer);
     }
     if (!res.ok) {
       const detail = res.status === 401 ? 'Hub rejected the selected API key.'

@@ -269,3 +269,38 @@ test('catalog retries interrupted transfers and distinguishes HTML, empty and ma
     if (ok) assert.match(r.stdout, /catalog: 2 visible/);
   }
 });
+
+test('catalog timeout tracks inactivity and retries a stalled body only once', async t => {
+  const { root, run } = sandbox();
+  // Scale the 45-second clock only inside this fixture's CLI process.
+  const preload = path.join(root, 'short-clock.cjs');
+  fs.writeFileSync(preload, `
+    const original = global.setTimeout;
+    global.setTimeout = (fn, ms, ...args) => original(fn, ms === 45000 ? 600 : ms, ...args);
+  `);
+  let requests = 0;
+  let stall = false;
+  const proxy = http.createServer((req, res) => {
+    requests++;
+    res.write('{"models":[');
+    if (stall) return;
+    let ticks = 0;
+    const interval = setInterval(() => {
+      if (++ticks < 9) res.write(' ');
+      else res.end('{"slug":"slow-model"}]}');
+    }, 100);
+    res.on('close', () => clearInterval(interval));
+  });
+  await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => proxy.close());
+  const env = { OCX_HUB: 'http://127.0.0.1:' + proxy.address().port, NODE_OPTIONS: '--require="' + preload + '"' };
+  const slow = await run(['models'], env);
+  assert.equal(slow.status, 0, slow.stderr);
+  assert.match(slow.stdout, /slow-model/);
+  assert.equal(requests, 1);
+  stall = true;
+  const stopped = await run(['models'], env);
+  assert.notEqual(stopped.status, 0);
+  assert.match(stopped.stderr, /нет данных 45 с, получено 11 байт/);
+  assert.equal(requests, 3);
+});
