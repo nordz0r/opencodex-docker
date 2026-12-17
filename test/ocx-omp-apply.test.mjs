@@ -35,7 +35,7 @@ function sandbox() {
   const ompHome = path.join(root, '.omp');
   fs.mkdirSync(path.join(ompHome, 'agent'), { recursive: true });
   const env = {
-    PATH: process.env.PATH, HOME: root, USERPROFILE: root,
+    PATH: path.join(root, 'empty-bin'), HOME: root, USERPROFILE: root,
     OCX_HUB: hub, OCX_API_TOKEN: 'test-token', OCX_NONINTERACTIVE: '1',
     OCX_STATE_HOME: path.join(root, '.ocx-export'), PI_CONFIG_DIR: '.omp',
     GROK_HOME: path.join(root, '.grok'), CODEX_HOME: path.join(root, '.codex'),
@@ -153,4 +153,30 @@ test('unreadable explicit key never falls back to a saved key', async () => {
   });
   assert.notEqual(result.status, 0);
   assert.equal(fs.existsSync(config), false);
+});
+
+test('standalone dry-run shows changes and leaves files, journal and logs intact', async () => {
+  const { root, config, models, run } = sandbox();
+  const original = 'enabledProviders: [other]\n';
+  fs.writeFileSync(config, original);
+  const before = await run(['apply', '--client', 'omp', '--dry-run']);
+  assert.equal(before.status, 0, before.stderr);
+  assert.match(before.stdout, /Apply preview/);
+  assert.match(before.stdout, /enabledProviders/);
+  assert.match(before.stdout, /\[redacted\]/);
+  assert.doesNotMatch(before.stdout, /test-token/);
+  assert.equal(fs.existsSync(path.join(root, '.ocx-export')), false);
+  assert.equal(fs.existsSync(models), false);
+  assert.equal(fs.readFileSync(config, 'utf8'), original);
+  const real = await run(['apply', '--client', 'omp']);
+  assert.equal(real.status, 0, real.stderr);
+  const files = [config, models, ...['integrations.json', 'ocx-export.log'].map(name => path.join(root, '.ocx-export', name))];
+  const snapshot = () => files.map(file => fs.readFileSync(file, 'utf8'));
+  const saved = snapshot();
+  const undo = await run(['restore', '--client', 'omp', '--dry-run']);
+  assert.equal(undo.status, 0, undo.stderr);
+  assert.match(undo.stdout, /Restore preview/);
+  assert.match(undo.stdout, /DELETE/);
+  assert.doesNotMatch(undo.stdout, /test-token/);
+  assert.deepEqual(snapshot(), saved);
 });

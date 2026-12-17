@@ -211,13 +211,20 @@ print(client.chat.completions.create(model="<id-модели>", messages=[{"role
 
 [`bin/ocx.mjs`](bin/ocx.mjs) — однофайловый скрипт на Node.js (≥ 18) без зависимостей. Он
 настраивает Codex CLI, Claude Code, Claude Desktop, Grok Build и Oh My Pi **на вашей рабочей
-машине** на работу через хаб. Каждое изменение записывается в журнал и отменяется командой `restore`.
+машине** на работу через хаб. Если локальный `ocx` уже подключён, скрипт передаёт синхронизацию ему.
+Запустите `node bin/ocx.mjs`, выберите стрелками подключение хаба, модели OMP или оба
+каталога. **Enter** запускает обновление, **Esc** отменяет. Для независимого OMP скрипт
+выполняет `omp models refresh` и сохраняет настройки провайдеров и ролей.
+Команда `node bin/ocx.mjs sync --dry-run` показывает, какие файлы скрипт сравнит после синхронизации хаба.
+
+В автономном режиме скрипт ведёт собственный журнал и поддерживает `restore`.
 
 ```bash
 curl -fsSLo ocx.mjs https://raw.githubusercontent.com/nordz0r/opencodex-docker/main/bin/ocx.mjs
 export OCX_HUB=https://ocx.example.com          # или http://127.0.0.1:10100 на самом хосте хаба
 export OCX_API_TOKEN_FILE=~/secrets/ocx_api_token
 node ocx.mjs models                              # каталог моделей хаба
+node ocx.mjs apply --client codex --client claude --dry-run
 node ocx.mjs apply --client codex --client claude
 node ocx.mjs restore --client claude             # откатить
 node ocx.mjs configure --omp-api anthropic-messages  # опциональный API для omp
@@ -227,7 +234,7 @@ node ocx.mjs apply --client omp
 Для скриптов: `node ocx.mjs apply --client omp -y` (или `--yes`) подтверждает ручные изменения
 без TTY. Preview и проверки остаются; флаг не действует для `restore`.
 
-Для `omp` доступны `openai-responses` (по умолчанию) и `anthropic-messages`.
+Для автономной настройки провайдера `ocx` в OMP доступны `openai-responses` (по умолчанию) и `anthropic-messages`.
 Существующие роли моделей, включая `modelRoles.judge`, сохраняются; их настройкой управляет сам omp.
 При отсутствии явного или сохранённого адреса используется `https://ocx.goldfinches.ru`.
 После `apply --client codex` запускайте Codex с ключом в `OCX_API_TOKEN`.

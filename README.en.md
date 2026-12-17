@@ -212,13 +212,20 @@ In GUI clients choose "OpenAI-compatible", set the base URL and paste the key as
 
 [`bin/ocx.mjs`](bin/ocx.mjs) is a single-file, dependency-free Node.js (≥ 18) script that configures
 Codex CLI, Claude Code, Claude Desktop, Grok Build and Oh My Pi on **your workstation** to use the
-hub. Every change is journaled and can be undone with `restore`.
+hub. When the installed `ocx` is connected, it handles synchronization.
+Run `node bin/ocx.mjs` and use the arrow keys to select the hub connection, independent
+OMP models or both catalogs. **Enter** starts the update and **Esc** cancels. Independent OMP
+uses `omp models refresh` and retains its providers and roles.
+Run `node bin/ocx.mjs sync --dry-run` to see which files will be compared after hub sync.
+
+Standalone mode uses its own journal and supports `restore`.
 
 ```bash
 curl -fsSLo ocx.mjs https://raw.githubusercontent.com/nordz0r/opencodex-docker/main/bin/ocx.mjs
 export OCX_HUB=https://ocx.example.com          # or http://127.0.0.1:10100 on the hub host
 export OCX_API_TOKEN_FILE=~/secrets/ocx_api_token
 node ocx.mjs models                              # list the hub catalog
+node ocx.mjs apply --client codex --client claude --dry-run
 node ocx.mjs apply --client codex --client claude
 node ocx.mjs restore --client claude             # undo
 node ocx.mjs configure --omp-api anthropic-messages  # optional OMP API
@@ -228,7 +235,7 @@ node ocx.mjs apply --client omp
 For scripts: `node ocx.mjs apply --client omp -y` (or `--yes`) accepts manual changes
 without a TTY. The preview and safety checks remain; the flag is not accepted by `restore`.
 
-OMP supports `openai-responses` (default) and `anthropic-messages`.
+The standalone OMP hub provider supports `openai-responses` (default) and `anthropic-messages`.
 Existing model roles, including `modelRoles.judge`, are preserved; configure them in omp itself.
 Without an explicit or saved hub URL, the CLI uses `https://ocx.goldfinches.ru`.
 After `apply --client codex`, launch Codex with the key in `OCX_API_TOKEN`.
