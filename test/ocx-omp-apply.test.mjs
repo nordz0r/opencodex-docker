@@ -229,3 +229,43 @@ test('OMP preview keeps other providers out of the comparison and handles reorde
   assert.match(preview.stdout, /Модели: 2 → 2 .*без изменений: 2/);
   assert.doesNotMatch(preview.stdout, /Удаление|Добавление|Параметры моделей|private-other|other-only/);
 });
+
+test('catalog retries interrupted transfers and distinguishes HTML, empty and malformed responses', async t => {
+  const { run } = sandbox();
+  let requests;
+  let mode;
+  const proxy = http.createServer((req, res) => {
+    requests++;
+    if (mode === 'abort' && requests === 1) {
+      res.writeHead(200, { 'Content-Length': 2000 });
+      res.write('{"models":');
+      setTimeout(() => res.destroy(), 25);
+      return;
+    }
+    if (mode === 'html') return res.end('<html>private-diagnostic</html>');
+    if (mode === 'malformed') return res.end('private-diagnostic');
+    if (mode === 'empty') return res.end('');
+    if (mode === 'truncated' && requests === 1) return res.end('{"models":[');
+    if (mode === 'auth') return res.writeHead(401).end('private-diagnostic');
+    res.end(JSON.stringify(catalog));
+  });
+  await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => proxy.close());
+  for (const [kind, expected, count, ok] of [
+    ['abort', /загрузка ответа прервана/, 2, true],
+    ['truncated', /неполный JSON/, 2, true],
+    ['html', /HTML вместо JSON/, 1, false],
+    ['empty', /пустой ответ/, 2, false],
+    ['malformed', /некорректный JSON/, 1, false],
+    ['auth', /HTTP 401/, 1, false],
+  ]) {
+    mode = kind;
+    requests = 0;
+    const r = await run(['models'], { OCX_HUB: 'http://127.0.0.1:' + proxy.address().port });
+    assert.equal(r.status === 0, ok, r.stderr);
+    assert.equal(requests, count, kind);
+    assert.match(r.stderr, expected);
+    assert.doesNotMatch(r.stdout + r.stderr, /private-diagnostic|test-token/);
+    if (ok) assert.match(r.stdout, /catalog: 2 visible/);
+  }
+});

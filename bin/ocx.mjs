@@ -1011,22 +1011,48 @@ function requestContext(opts = {}) {
 async function hubJson(hub, endpoint, token, source, anthropic = true) {
   const headers = { Authorization: `Bearer ${token}`, 'x-opencodex-api-key': token, Accept: 'application/json' };
   if (anthropic) headers['anthropic-version'] = '2023-06-01';
-  let res;
-  try {
-    res = await fetch(`${hub}${endpoint}`, {
-      headers,
-      redirect: 'error',
-      signal: AbortSignal.timeout(15_000),
-    });
-  } catch {
-    die(`Hub ${endpoint}: request failed (network, redirect, or 15s timeout)`);
+  // The timeout covers the body too. A large catalog may still be in flight
+  // long after the hub has returned a successful status and headers.
+  const timeout = endpoint === '/v1/catalog' ? 45_000 : 15_000;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const signal = AbortSignal.timeout(timeout);
+    let res;
+    let body;
+    try {
+      res = await fetch(`${hub}${endpoint}`, { headers, redirect: 'error', signal });
+      if (res.ok) body = await res.text();
+    } catch (error) {
+      const code = error.cause?.code;
+      const timedOut = signal.aborted || error.name === 'TimeoutError';
+      const transient = timedOut || res || ['ECONNRESET', 'ETIMEDOUT', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT'].includes(code);
+      const reason = timedOut ? `тайм-аут ${timeout / 1000} с`
+        : res ? 'загрузка ответа прервана' : 'ошибка подключения или перенаправление';
+      if (!attempt && transient) {
+        process.stderr.write(`Hub ${endpoint}: ${reason}. Повторяю запрос.\n`);
+        continue;
+      }
+      die(`Hub ${endpoint}: ${reason}. Хаб: ${hub}`);
+    }
+    if (!res.ok) {
+      const detail = res.status === 401 ? 'Hub rejected the selected API key.'
+        : res.status === 403 ? 'The selected API key has no access to this endpoint.' : 'Hub request failed.';
+      die(`Hub ${endpoint}: HTTP ${res.status} — ${detail}\n  hub: ${hub}\n  key source: ${source} (value hidden)\n  ${res.status === 401 ? 'Check this key or update it with node ocx.mjs configure; lower-priority keys are not tried automatically.' : 'Check the Hub and selected key.'}`);
+    }
+    // Never echo the body or a parser message that could include credentials.
+    try { return JSON.parse(body); } catch (error) {
+      const empty = !body.trim();
+      const html = /^\s*<(?:!doctype\s+html|html\b)/i.test(body);
+      const truncated = !html && (empty || /unexpected end|unterminated string/i.test(error.message));
+      const reason = empty ? 'пустой ответ' : html ? 'получен HTML вместо JSON'
+        : truncated ? 'неполный JSON' : 'некорректный JSON';
+      const detail = `Hub ${endpoint}: ${reason} (HTTP ${res.status}, ${Buffer.byteLength(body)} байт)`;
+      if (!attempt && truncated) {
+        process.stderr.write(`${detail}. Повторяю запрос.\n`);
+        continue;
+      }
+      die(`${detail}. Хаб: ${hub}`);
+    }
   }
-  if (!res.ok) {
-    const detail = res.status === 401 ? 'Hub rejected the selected API key.'
-      : res.status === 403 ? 'The selected API key has no access to this endpoint.' : 'Hub request failed.';
-    die(`Hub ${endpoint}: HTTP ${res.status} — ${detail}\n  hub: ${hub}\n  key source: ${source} (value hidden)\n  ${res.status === 401 ? 'Check this key or update it with node ocx.mjs configure; lower-priority keys are not tried automatically.' : 'Check the Hub and selected key.'}`);
-  }
-  try { return await res.json(); } catch { die(`Hub ${endpoint}: invalid JSON`); }
 }
 
 // ---------------- claude settings.json env block ----------------
