@@ -597,16 +597,53 @@ function ompFieldValue(key, value) {
   return terminalText(value);
 }
 
+// Keep long model IDs intact. A wide entry gets a row of its own instead
+// of forcing the entire list into a single column.
+function previewWidth() {
+  const columns = Number(process.stdout.columns || process.env.COLUMNS);
+  return Number.isFinite(columns) && columns > 0 ? Math.min(240, Math.floor(columns)) : 80;
+}
+
+function sectionTitle(label, color) {
+  const rule = '─'.repeat(Math.max(0, previewWidth() - visLen(label) - 5));
+  write(`  ${color(ui.bold(label))}  ${ui.dim(rule)}`.trimEnd());
+}
+
+function modelGrid(items) {
+  const room = Math.max(1, previewWidth() - 5);
+  const gap = 3;
+  const widths = items.map(visLen);
+  const median = [...widths].sort((a, b) => a - b)[Math.floor(items.length / 2)];
+  const columns = Math.max(1, Math.min(5, Math.floor((room + gap) / (Math.max(16, median) + gap))));
+  const cell = Math.floor((room + gap) / columns);
+  let row = '';
+  for (const [i, item] of items.entries()) {
+    const span = Math.ceil((widths[i] + gap) / cell) * cell;
+    if (row && visLen(row) + widths[i] > room) {
+      write('    ' + row.trimEnd());
+      row = '';
+    }
+    row += padVis(item, span);
+  }
+  if (row) write('    ' + row.trimEnd());
+}
+
+function modelSummary(before, after, unchanged) {
+  const counts = `Модели: ${ui.dim(before)} ${ui.cyan('→')} ${ui.bold(after)}`;
+  const kept = `без изменений: ${unchanged}`;
+  write(`  ${counts}${visLen(counts) + kept.length + 8 <= previewWidth() ? '   ·   ' : '\n  '}${ui.dim(kept)}`);
+}
+
 function ompFieldChanges(before, after, baseline) {
   const rows = [];
   for (const key of new Set([...before.keys(), ...after.keys()])) {
     const from = before.get(key);
     const to = after.get(key);
     if (from === to) continue;
-    const manual = baseline && baseline.get(key) !== from ? ui.yellow(' · ручная правка') : '';
+    const manual = baseline && baseline.get(key) !== from ? ui.yellow(' *') : '';
     const change = key === 'apiKey' && from && to
       ? 'будет заменён [redacted]'
-      : `${ompFieldValue(key, from)} → ${ompFieldValue(key, to)}`;
+      : `${ui.dim(ompFieldValue(key, from))} ${ui.cyan('→')} ${ui.yellow(ompFieldValue(key, to))}`;
     rows.push(`${ompLabels[key]}: ${change}${manual}`);
   }
   return rows;
@@ -616,7 +653,8 @@ function printOmpPreview({ file, snapshot, after, manual, baseline }) {
   const before = ompProviderView(snapshot);
   const next = ompProviderView(after);
   const saved = manual ? ompProviderView(baseline) : null;
-  write(`\n  ${ui.bold('Oh My Pi · providers.ocx')}  ${ui.dim(shortPath(file))}`);
+  sectionTitle('Oh My Pi · ocx', ui.cyan);
+  write(`  ${ui.dim(shortPath(file))}`);
   if (!after) write(ui.red('  Файл будет удалён.'));
   else if (!snapshot) write(ui.green('  Будет создан файл с провайдером ocx.'));
   if (!before || !next) {
@@ -632,7 +670,7 @@ function printOmpPreview({ file, snapshot, after, manual, baseline }) {
     if (rows.length) edited.push({ id, rows });
   }
   const unchanged = before.models.size - removed.length - edited.length;
-  write(`  Модели: ${before.models.size} → ${next.models.size}   ·   без изменений: ${unchanged}`);
+  modelSummary(before.models.size, next.models.size, unchanged);
   if (before.present !== next.present && after && snapshot) {
     write(next.present ? '  Добавится провайдер ocx.' : '  Провайдер ocx будет удалён.');
   }
@@ -640,29 +678,34 @@ function printOmpPreview({ file, snapshot, after, manual, baseline }) {
   for (const row of settings) write(`  ${row}`);
   if (snapshot && after && snapshot.mode !== after.mode) write(`  Права: ${snapshot.mode.toString(8)} → ${after.mode.toString(8)}`);
   if (removed.length) {
-    write(ui.red(`\n  − Исчезнут из ocx (${removed.length})`));
-    for (const id of removed) {
+    sectionTitle(`− Удаление (${removed.length})`, ui.red);
+    modelGrid(removed.map(id => {
       const prev = saved?.models.get(id);
       const changed = saved && (!prev || ompFieldChanges(prev, before.models.get(id)).length);
-      write(`    ${terminalText(id)}${changed ? ui.yellow(' · ручная правка') : ''}`);
-    }
+      return ui.red(terminalText(id)) + (changed ? ui.yellow(' *') : '');
+    }));
   }
   if (added.length) {
-    write(ui.green(`\n  + Добавятся в ocx (${added.length})`));
-    for (const id of added) write(`    ${terminalText(id)}${saved?.models.has(id) ? ui.yellow(' · вернётся после удаления') : ''}`);
+    sectionTitle(`+ Добавление (${added.length})`, ui.green);
+    modelGrid(added.map(id => ui.green(terminalText(id)) + (saved?.models.has(id) ? ui.yellow(' *') : '')));
   }
   if (edited.length) {
-    write(ui.yellow(`\n  ~ Изменятся параметры (${edited.length})`));
+    sectionTitle(`~ Параметры моделей (${edited.length})`, ui.yellow);
     for (const { id, rows } of edited) {
       write(`    ${ui.bold(terminalText(id))}`);
       for (const row of rows) write(`      ${row}`);
     }
   }
+  const warnings = [];
   if (before.extra.join('\n') !== next.extra.join('\n')) {
-    write(ui.yellow('  ! Изменятся дополнительные поля или комментарии внутри providers.ocx.'));
+    warnings.push('Изменятся дополнительные поля или комментарии в providers.ocx.');
   }
   if (manual) {
-    write(ui.yellow('  ! После предыдущего запуска файл изменился. Метка «ручная правка» показывает, что будет перезаписано.'));
+    warnings.push('Файл изменён после последней записи.');
+    const marked = [...settings, ...edited.flatMap(item => item.rows)].some(row => stripAnsi(row).endsWith(' *'))
+      || added.some(id => saved?.models.has(id))
+      || removed.some(id => saved && (!saved.models.has(id) || ompFieldChanges(saved.models.get(id), before.models.get(id)).length));
+    if (marked) warnings.push(ui.yellow('* Ручная правка будет перезаписана.'));
   }
   if (before.models.size === next.models.size && !added.length && !removed.length
     && [...before.models.keys()].join('\n') !== [...next.models.keys()].join('\n')) {
@@ -672,11 +715,17 @@ function printOmpPreview({ file, snapshot, after, manual, baseline }) {
     const config = readTrimmedFile(path.join(path.dirname(file), 'config.yml'));
     const roles = /^modelRoles: *\n((?:[ \t]+.*(?:\n|$))*)/m.exec(config)?.[1] || '';
     for (const match of roles.matchAll(/^  ([\w-]+):\s*["']?ocx\/([^"'\s]+)["']?\s*$/gm)) {
-      if (removed.includes(match[2])) write(ui.red(`  ! Роль ${match[1]} останется без модели ocx/${terminalText(match[2])}`));
+      if (removed.includes(match[2])) {
+        const label = `Роль ${match[1]} потеряет модель`;
+        const model = 'ocx/' + terminalText(match[2]);
+        const sep = visLen(label + model) + 5 < previewWidth() ? ' ' : '\n      ';
+        warnings.push(ui.red(label + sep + model));
+      }
     }
   }
-  if (after && !removed.length && !added.length && !edited.length && !settings.length) {
-    write(ui.dim('  Состав моделей и известные параметры ocx сохранятся.'));
+  if (warnings.length) {
+    sectionTitle('! Проверьте перед записью', ui.yellow);
+    for (const warning of warnings) write(`    ${warning}`);
   }
 }
 
@@ -684,14 +733,14 @@ function printChangePreview(changes, title = 'Apply preview') {
   const modelFiles = changes.filter(c => c.client === 'omp' && path.basename(c.file) === 'models.yml');
   if (modelFiles.length) {
     if (title !== 'Apply preview') write(ui.bold('Восстановление'));
-    else if (!previewOnly) write(ui.bold('Предпросмотр'));
+    else if (!previewOnly) write(ui.cyan('Предпросмотр'));
     for (const change of modelFiles) {
       if (sameSnapshot(change.snapshot, change.after)) write(`  ${shortPath(change.file)} · без изменений`);
       else printOmpPreview(change);
     }
     changes = changes.filter(change => !modelFiles.includes(change));
     if (title === 'Apply preview' && !changes.some(change => change.client === 'omp')) {
-      write(ui.dim('  config.yml и назначения ролей OMP не изменятся.'));
+      write(ui.dim('  config.yml не изменится.'));
     }
     if (!changes.length) { write(''); return; }
   }
@@ -1902,15 +1951,16 @@ function modelIndex(text) {
 
 function printModelChanges(before, after) {
   if (!before || !after) return write('    Каталог изменён. Не удалось сравнить модели.');
-  write(`    Модели: ${before.size} → ${after.size}`);
+  const kept = [...before.keys()].filter(id => after.has(id) && before.get(id) === after.get(id));
+  modelSummary(before.size, after.size, kept.length);
   for (const [label, ids, color] of [
     ['+ добавлены', [...after.keys()].filter(id => !before.has(id)), ui.green],
     ['− удалены', [...before.keys()].filter(id => !after.has(id)), ui.red],
     ['~ изменены', [...after.keys()].filter(id => before.has(id) && before.get(id) !== after.get(id)), ui.yellow],
   ]) {
     if (!ids.length) continue;
-    write(color(`    ${label} (${ids.length})`));
-    for (const id of ids) write(`      ${terminalText(id)}`);
+    sectionTitle(`${label} (${ids.length})`, color);
+    modelGrid(ids.map(id => color(terminalText(id))));
   }
 }
 
@@ -2258,6 +2308,11 @@ function cmdStatus(opts, native) {
 }
 
 function printApplyReport(hub, source, files, clients, modelCounts) {
+  if (clients.length === 1 && clients[0] === 'omp') {
+    const count = files.filter(item => item.state !== 'same').length;
+    info(`Oh My Pi · моделей: ${modelCounts.omp} · файлов изменено: ${count}`);
+    return;
+  }
   info(`OCX configuration  |  applied`);
   info(`  Hub          ${hub}`);
   info(`  Key source   ${source} (value hidden)`);

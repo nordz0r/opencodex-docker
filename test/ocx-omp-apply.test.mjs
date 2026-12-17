@@ -195,13 +195,25 @@ test('OMP preview matches model IDs, shows every removal, role risk and manual f
   assert.equal(preview.status, 0, preview.stderr);
   const text = preview.stdout;
   assert.match(text, /Модели: 21 → 2/);
-  assert.match(text, /Исчезнут из ocx \(20\)[\s\S]+clab\/old-19/);
-  assert.match(text, /Добавятся в ocx \(1\)\s+gpt-6\.1-sol/);
-  assert.match(text, /Изменятся параметры \(1\)\s+gpt-6-luna/);
-  assert.match(text, /Лимит ответа: 64\s000 → не задано · ручная правка/);
+  assert.match(text, /Удаление \(20\)[\s\S]+clab\/old-19/);
+  assert.match(text, /Добавление \(1\)[ ─]*\s+gpt-6\.1-sol/);
+  assert.match(text, /Параметры моделей \(1\)[ ─]*\s+gpt-6-luna/);
+  assert.match(text, /Лимит ответа: 64\s000 → не задано \*/);
   assert.match(text, /Роль judge .*ocx\/clab\/old-19/);
   assert.match(text, /Ключ API: будет заменён \[redacted\]/);
   assert.doesNotMatch(text, /private-old-value|test-token|more entry|Was\s+Now|Роль default/);
+  assert.match(text, /\* Ручная правка будет перезаписана/);
+  const grid = output => output.split('\n').filter(line => /^    clab\/old-/.test(line));
+  const narrow = await run(['apply', '--client', 'omp', '--dry-run'], { COLUMNS: '40' });
+  const wide = await run(['apply', '--client', 'omp', '--dry-run'], { COLUMNS: '120' });
+  assert.ok(grid(wide.stdout).length < grid(narrow.stdout).length);
+  for (const [result, width] of [[narrow, 40], [wide, 120]]) {
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stdout, /\x1b/);
+    const lines = grid(result.stdout);
+    assert.ok(lines.every(line => line.length <= width));
+    assert.deepEqual(lines.join(' ').match(/clab\/old-\d+/g), Array.from({ length: 20 }, (_, i) => 'clab/old-' + i));
+  }
   assert.equal(fs.readFileSync(models, 'utf8'), old);
 });
 
@@ -215,5 +227,5 @@ test('OMP preview keeps other providers out of the comparison and handles reorde
   const preview = await run(['apply', '--client', 'omp', '--dry-run']);
   assert.equal(preview.status, 0, preview.stderr);
   assert.match(preview.stdout, /Модели: 2 → 2 .*без изменений: 2/);
-  assert.doesNotMatch(preview.stdout, /Исчезнут|Добавятся|Изменятся параметры|private-other|other-only/);
+  assert.doesNotMatch(preview.stdout, /Удаление|Добавление|Параметры моделей|private-other|other-only/);
 });
