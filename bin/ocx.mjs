@@ -1417,15 +1417,19 @@ function ompModelsFromHub(modelsData, catalogData) {
     if (!id || OMP_VARIANT_ID.test(id) || OMP_EXCLUDED_PREFIX.some((prefix) => id.startsWith(prefix))) continue;
     const caps = row.capabilities && typeof row.capabilities === 'object' ? row.capabilities : {};
     const catalogRow = catalogByKey.get(ompModelKey(id));
-    const effortRows = Array.isArray(row.reasoning_efforts) ? row.reasoning_efforts : [];
-    const efforts = ompEffortList(effortRows.map((entry) => entry?.value));
+    const catalogEfforts = catalogReasoningEfforts(catalogRow?.supported_reasoning_levels).efforts;
+    const effortRows = Array.isArray(row.reasoning_efforts) ? row.reasoning_efforts : null;
+    const declaredReasoning = typeof caps.supports_reasoning === 'boolean' ? caps.supports_reasoning
+      : typeof row.supports_reasoning_effort === 'boolean' ? row.supports_reasoning_effort : null;
+    const efforts = effortRows !== null ? ompEffortList(effortRows.map((entry) => typeof entry === 'string' ? entry : entry?.value))
+      : declaredReasoning === true && catalogEfforts !== null ? ompEffortList(catalogEfforts) : null;
     byKey.set(ompModelKey(id), {
       id: typeof catalogRow?.slug === 'string' && catalogRow.slug ? catalogRow.slug : id,
       name: ompDisplayName(catalogRow, id),
       contextWindow: catalogTokenLimit(caps.context_length) ?? catalogTokenLimit(catalogRow?.context_window),
       maxTokens: catalogTokenLimit(caps.max_output_tokens),
       input: catalogInputModalities(caps),
-      reasoning: typeof caps.supports_reasoning === 'boolean' ? caps.supports_reasoning : null,
+      reasoning: declaredReasoning ?? (effortRows !== null && efforts.length ? true : null),
       reasoningEfforts: efforts,
     });
   }
@@ -1445,6 +1449,33 @@ function ompModelsFromHub(modelsData, catalogData) {
     });
   }
   return [...byKey.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+// Keep known values for the same model when the hub omits capabilities.
+// A positive response from the hub always takes precedence over saved values.
+function preserveOmpCapabilities(models, existing) {
+  const view = ompProviderView({ data: Buffer.from(existing).toString('base64') });
+  if (!view) return models;
+  return models.map(model => {
+    const previous = view.models.get(model.id);
+    if (!previous) return model;
+    const raw = previous.get('maxTokens');
+    const limit = raw && /^\d+$/.test(raw) ? catalogTokenLimit(Number(raw)) : null;
+    const oldInput = previous.get('input');
+    const input = oldInput && /^\[(?:[a-z]+(?:,\s*)?)*\]$/.test(oldInput)
+      ? parseYamlFlowSeq(oldInput).filter(value => ['text', 'image'].includes(value)) : null;
+    const rawReasoning = previous.get('reasoning');
+    const reasoning = rawReasoning === 'true' ? true : rawReasoning === 'false' ? false : null;
+    const oldEfforts = previous.get('efforts');
+    const efforts = previous.get('mode') === 'effort' && oldEfforts && /^\[(?:[a-z]+(?:,\s*)?)*\]$/.test(oldEfforts)
+      ? ompEffortList(parseYamlFlowSeq(oldEfforts)) : null;
+    return { ...model,
+      maxTokens: model.maxTokens ?? limit,
+      input: model.input ?? input,
+      reasoning: model.reasoning ?? reasoning,
+      reasoningEfforts: model.reasoningEfforts ?? efforts,
+    };
+  });
 }
 
 function grokPreferredDefault(models, currentDefault) {
@@ -2446,7 +2477,8 @@ async function cmdToggle(opts, enabled, native) {
             const dir = ompAgentDir(home);
             const modelFile = path.join(dir, 'models.yml');
             const before = fs.existsSync(modelFile) ? fs.readFileSync(modelFile, 'utf8') : '';
-            stageFile(modelFile, upsertYamlMapChild(before, 'providers', OMP_PROVIDER, buildOmpOcxProviderBlock(hub, token, ompModels, ompApi)));
+            const effectiveModels = preserveOmpCapabilities(ompModels, before);
+            stageFile(modelFile, upsertYamlMapChild(before, 'providers', OMP_PROVIDER, buildOmpOcxProviderBlock(hub, token, effectiveModels, ompApi)));
             const configFile = path.join(dir, 'config.yml');
             if (fs.existsSync(configFile)) {
               const old = fs.readFileSync(configFile, 'utf8');

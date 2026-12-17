@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { ompModelsFromHub } from '../bin/ocx.mjs';
 
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'ocx.mjs');
 const catalog = { models: [
@@ -198,7 +199,8 @@ test('OMP preview matches model IDs, shows every removal, role risk and manual f
   assert.match(text, /Удаление \(20\)[\s\S]+clab\/old-19/);
   assert.match(text, /Добавление \(1\)[ ─]*\s+gpt-6\.1-sol/);
   assert.match(text, /Параметры моделей \(1\)[ ─]*\s+gpt-6-luna/);
-  assert.match(text, /Лимит ответа: 64\s000 → не задано \*/);
+  assert.doesNotMatch(text, /Лимит ответа:/);
+  assert.doesNotMatch(text, /Уровни усилий:/);
   assert.match(text, /Роль judge .*ocx\/clab\/old-19/);
   assert.match(text, /Ключ API: будет заменён \[redacted\]/);
   assert.doesNotMatch(text, /private-old-value|test-token|more entry|Was\s+Now|Роль default/);
@@ -303,4 +305,37 @@ test('catalog timeout tracks inactivity and retries a stalled body only once', a
   assert.notEqual(stopped.status, 0);
   assert.match(stopped.stderr, /нет данных 45 с, получено 11 байт/);
   assert.equal(requests, 3);
+});
+
+
+test('OMP merges missing model capabilities with catalog while respecting explicit values', () => {
+  const modelCatalog = { models: [
+    { slug: 'example/model', context_window: 128000, input_modalities: ['text', 'image', 'audio'], supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }, { effort: 'ultra' }] },
+    { slug: 'example/no-reasoning', supported_reasoning_levels: [{ effort: 'high' }] },
+  ] };
+  const rows = { data: [
+    { id: 'example/model', capabilities: { supports_tool_use: true, supports_reasoning: true } },
+    { id: 'example/no-reasoning', capabilities: { supports_reasoning: false }, reasoning_efforts: [] },
+  ] };
+  const merged = ompModelsFromHub(rows, modelCatalog);
+  assert.deepEqual(merged[0].reasoningEfforts, ['low', 'high']);
+  assert.equal(merged[0].input, null);
+  assert.equal(merged[0].reasoning, true);
+  assert.equal(merged[0].contextWindow, 128000);
+  assert.equal(merged[1].reasoning, false);
+  assert.deepEqual(merged[1].reasoningEfforts, []);
+});
+
+
+test('OMP keeps existing capabilities when hub returns no model metadata', async () => {
+  const { models, run } = sandbox();
+  fs.writeFileSync(models, 'providers:\n  ocx:\n    baseUrl: "' + hub + '/v1"\n    apiKey: "test-token"\n    api: openai-responses\n    auth: apiKey\n    models:\n      - id: "gpt-6-luna"\n        name: "Luna"\n        reasoning: true\n        input: [text, image]\n        maxTokens: 16384\n        thinking:\n          mode: effort\n          efforts: [low, medium, high, xhigh, max]\n');
+  const result = await run(['apply', '--client', 'omp']);
+  assert.equal(result.status, 0, result.stderr);
+  const text = fs.readFileSync(models, 'utf8');
+  assert.match(text, /reasoning: true/);
+  assert.match(text, /input: \[text, image\]/);
+  assert.match(text, /maxTokens: 16384/);
+  assert.match(text, /efforts: \[low, medium, high, xhigh, max\]/);
+  assert.doesNotMatch(result.stdout, /Лимит ответа:|Уровни усилий:/);
 });
