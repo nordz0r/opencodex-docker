@@ -1,10 +1,8 @@
 #!/usr/bin/env node
-// Hub-only client configurator for Node.js >= 18, Windows and Linux/WSL.
-// Downloads model assignments using an existing data-plane key. No local OCX
-// binary, proxy or client installer is needed. Client changes are journaled;
-// restore refuses to overwrite files edited after apply.
+// Connected machines delegate to ocx. Standalone changes use a private journal.
 
 import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -173,7 +171,9 @@ function redact(text) {
     .replace(/("(?:token|apiKey|api_key|secret|password|authorization|pairingCode|serviceKey)"\s*:\s*)"[^"]*"/gi, '$1"[redacted]"');
 }
 
+let previewOnly = false;
 function flog(message) {
+  if (previewOnly) return;
   try {
     const file = logFilePath();
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -208,7 +208,7 @@ const padVis = (s, n) => {
 };
 const termWidth = () => {
   const cols = Number(process.stdout.columns) || 80;
-  return Math.max(58, Math.min(82, cols));
+  return Math.max(58, Math.min(120, cols));
 };
 
 const write = (line) => process.stdout.write(`${line}\n`);
@@ -465,24 +465,57 @@ function diffRecords(ops) {
   return { records, added: added.length, removed: removed.length };
 }
 
-// Interactive yes/no. Returns null when no terminal is available — piped input,
-// CI, or an explicit OCX_NONINTERACTIVE run — which callers must treat as
-// "cannot confirm", never as consent.
-function promptContinue(question) {
-  if (process.env.OCX_NONINTERACTIVE) return Promise.resolve(null);
-  if (!process.stdin.isTTY || !process.stdout.isTTY) return Promise.resolve(null);
-  return new Promise((resolve) => {
-    // The interactive menu leaves stdin cooked before it calls apply, but never
-    // assume it: drop raw mode for the prompt and put it back afterwards.
+// One keystroke confirms the visible action. Piped stdin never confirms.
+function chooseAction(labels, title = '') {
+  return new Promise(resolve => {
+    const screen = new Screen(process.stdout);
     const wasRaw = Boolean(process.stdin.isRaw);
-    if (wasRaw) { try { process.stdin.setRawMode(false); } catch { /* ignore */ } }
-    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-    rl.question(question, (answer) => {
-      rl.close();
-      if (wasRaw) { try { process.stdin.setRawMode(true); } catch { /* ignore */ } }
-      resolve(/^y(es)?$/i.test(answer.trim()));
-    });
+    let focus = 0;
+    function render() {
+      const width = Math.min(termWidth(), Math.max(32, process.stdout.columns || 80));
+      const rows = title ? [boxTop(width, title)] : [];
+      for (const [i, label] of labels.entries()) {
+        const short = label.length > width - 8 ? label.slice(0, width - 9) + '…' : label;
+        const line = i === focus ? ui.cyan(`  ❯ ${ui.bold(short)}`) : `    ${short}`;
+        rows.push(title ? boxRow(width, line) : line);
+      }
+      const hint = `${labels.length > 1 ? '↑↓ выбрать  ·  ' : ''}Enter применить  ·  Esc отменить`;
+      const shortHint = labels.length > 1 ? '↑↓ · Enter · Esc' : 'Enter · Esc';
+      const footer = hint.length + 6 < width ? hint : shortHint;
+      rows.push(title ? boxBottom(width, footer) : ui.dim('  ' + footer));
+      screen.render(rows);
+    }
+    function finish(answer) {
+      process.stdin.off('data', onData);
+      process.stdin.off('end', cancel);
+      process.stdin.setRawMode(wasRaw);
+      process.stdin.pause();
+      screen.clear();
+      process.stdout.write('\n');
+      resolve(answer);
+    }
+    const cancel = () => finish(-1);
+    function onData(data) {
+      for (const event of parseEvents(data.toString('latin1'))) {
+        if (event.type === 'enter') return finish(focus);
+        if (['interrupt', 'esc'].includes(event.type) || ['q', 'n'].includes(event.key)) return cancel();
+        if (event.type === 'up' || event.type === 'down') {
+          focus = (focus + (event.type === 'up' ? -1 : 1) + labels.length) % labels.length;
+          render();
+        }
+      }
+    }
+    process.stdin.setRawMode(true);
+    process.stdin.on('data', onData);
+    process.stdin.once('end', cancel);
+    process.stdin.resume();
+    render();
   });
+}
+
+async function promptContinue(question) {
+  if (!realTty || process.env.OCX_NONINTERACTIVE) return null;
+  return await chooseAction([question]) === 0;
 }
 
 const SECRET_LINE = /(["']?[\w.-]*(?:api[-_]?key|token|secret|password|authorization)[\w.-]*["']?\s*[:=]\s*).*/i;
@@ -508,7 +541,209 @@ function previewText(snapshot, ids) {
   }).join('\n');
 }
 
-function printChangePreview(changes) {
+// Read only the providers.ocx subset emitted by buildOmpOcxProviderBlock.
+// Never pair YAML list entries by position or print arbitrary YAML values.
+function ompProviderView(snapshot) {
+  const lines = splitYamlLines(snapshotText(snapshot));
+  const { childStart, childEnd } = findYamlChildRange(lines, 'providers', OMP_PROVIDER);
+  const view = { settings: new Map(), models: new Map(), extra: [], present: childStart >= 0 };
+  if (!view.present) return view;
+  let model;
+  let inModels = false;
+  for (const line of lines.slice(childStart, childEnd)) {
+    if (!line.trim() || line === '  ocx:' || line === '        thinking:') continue;
+    if (line === '    models:') { inModels = true; continue; }
+    const id = /^      - id:\s*(.+)$/.exec(line);
+    if (inModels && id) {
+      const name = yamlUnquote(id[1].trim());
+      if (!name || view.models.has(name)) return null;
+      model = new Map();
+      view.models.set(name, model);
+      continue;
+    }
+    const field = /^( +)([\w-]+):\s*(.+)$/.exec(line);
+    if (field?.[1].length === 4 && ['baseUrl', 'apiKey', 'api', 'auth'].includes(field[2])) {
+      view.settings.set(field[2], yamlUnquote(field[3].trim()));
+      inModels = false;
+    } else if (inModels && model && field && [8, 10].includes(field[1].length)
+      && ['name', 'input', 'reasoning', 'contextWindow', 'maxTokens', 'mode', 'efforts'].includes(field[2])) {
+      model.set(field[2], yamlUnquote(field[3].trim()));
+    } else if (/^\s*-\s+/.test(line)) return null;
+    else view.extra.push(line);
+  }
+  return view;
+}
+
+const ompLabels = {
+  name: 'Название', input: 'Вход', reasoning: 'Рассуждение', contextWindow: 'Контекст',
+  maxTokens: 'Лимит ответа', mode: 'Режим рассуждения', efforts: 'Уровни усилий',
+  api: 'API', auth: 'Авторизация', baseUrl: 'Адрес', apiKey: 'Ключ API',
+};
+const terminalText = value => String(value).replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '');
+
+function ompFieldValue(key, value) {
+  if (value === undefined) return 'не задано';
+  if (key === 'apiKey') return '[redacted]';
+  if (key === 'baseUrl') {
+    try {
+      const url = new URL(value);
+      return url.origin;
+    } catch { return '[redacted]'; }
+  }
+  if (key === 'reasoning' && ['true', 'false'].includes(value)) return value === 'true' ? 'да' : 'нет';
+  if (['contextWindow', 'maxTokens'].includes(key) && /^\d+$/.test(value)) {
+    return Number(value).toLocaleString('ru-RU');
+  }
+  return terminalText(value);
+}
+
+// Keep long model IDs intact. A wide entry gets a row of its own instead
+// of forcing the entire list into a single column.
+function previewWidth() {
+  const columns = Number(process.stdout.columns || process.env.COLUMNS);
+  return Number.isFinite(columns) && columns > 0 ? Math.min(240, Math.floor(columns)) : 80;
+}
+
+function sectionTitle(label, color) {
+  const rule = '─'.repeat(Math.max(0, previewWidth() - visLen(label) - 5));
+  write(`  ${color(ui.bold(label))}  ${ui.dim(rule)}`.trimEnd());
+}
+
+function modelGrid(items) {
+  const room = Math.max(1, previewWidth() - 5);
+  const gap = 3;
+  const widths = items.map(visLen);
+  const median = [...widths].sort((a, b) => a - b)[Math.floor(items.length / 2)];
+  const columns = Math.max(1, Math.min(5, Math.floor((room + gap) / (Math.max(16, median) + gap))));
+  const cell = Math.floor((room + gap) / columns);
+  let row = '';
+  for (const [i, item] of items.entries()) {
+    const span = Math.ceil((widths[i] + gap) / cell) * cell;
+    if (row && visLen(row) + widths[i] > room) {
+      write('    ' + row.trimEnd());
+      row = '';
+    }
+    row += padVis(item, span);
+  }
+  if (row) write('    ' + row.trimEnd());
+}
+
+function modelSummary(before, after, unchanged) {
+  const counts = `Модели: ${ui.dim(before)} ${ui.cyan('→')} ${ui.bold(after)}`;
+  const kept = `без изменений: ${unchanged}`;
+  write(`  ${counts}${visLen(counts) + kept.length + 8 <= previewWidth() ? '   ·   ' : '\n  '}${ui.dim(kept)}`);
+}
+
+function ompFieldChanges(before, after, baseline) {
+  const rows = [];
+  for (const key of new Set([...before.keys(), ...after.keys()])) {
+    const from = before.get(key);
+    const to = after.get(key);
+    if (from === to) continue;
+    const manual = baseline && baseline.get(key) !== from ? ui.yellow(' *') : '';
+    const change = key === 'apiKey' && from && to
+      ? 'будет заменён [redacted]'
+      : `${ui.dim(ompFieldValue(key, from))} ${ui.cyan('→')} ${ui.yellow(ompFieldValue(key, to))}`;
+    rows.push(`${ompLabels[key]}: ${change}${manual}`);
+  }
+  return rows;
+}
+
+function printOmpPreview({ file, snapshot, after, manual, baseline }) {
+  const before = ompProviderView(snapshot);
+  const next = ompProviderView(after);
+  const saved = manual ? ompProviderView(baseline) : null;
+  sectionTitle('Oh My Pi · ocx', ui.cyan);
+  write(`  ${ui.dim(shortPath(file))}`);
+  if (!after) write(ui.red('  Файл будет удалён.'));
+  else if (!snapshot) write(ui.green('  Будет создан файл с провайдером ocx.'));
+  if (!before || !next) {
+    write(ui.yellow('  Не удалось однозначно сопоставить ID моделей. Проверьте блок providers.ocx перед записью.'));
+    return;
+  }
+  const removed = [...before.models.keys()].filter(id => !next.models.has(id));
+  const added = [...next.models.keys()].filter(id => !before.models.has(id));
+  const edited = [];
+  for (const [id, model] of next.models) {
+    if (!before.models.has(id)) continue;
+    const rows = ompFieldChanges(before.models.get(id), model, saved && (saved.models.get(id) || new Map()));
+    if (rows.length) edited.push({ id, rows });
+  }
+  const unchanged = before.models.size - removed.length - edited.length;
+  modelSummary(before.models.size, next.models.size, unchanged);
+  if (before.present !== next.present && after && snapshot) {
+    write(next.present ? '  Добавится провайдер ocx.' : '  Провайдер ocx будет удалён.');
+  }
+  const settings = ompFieldChanges(before.settings, next.settings, saved?.settings);
+  for (const row of settings) write(`  ${row}`);
+  if (snapshot && after && snapshot.mode !== after.mode) write(`  Права: ${snapshot.mode.toString(8)} → ${after.mode.toString(8)}`);
+  if (removed.length) {
+    sectionTitle(`− Удаление (${removed.length})`, ui.red);
+    modelGrid(removed.map(id => {
+      const prev = saved?.models.get(id);
+      const changed = saved && (!prev || ompFieldChanges(prev, before.models.get(id)).length);
+      return ui.red(terminalText(id)) + (changed ? ui.yellow(' *') : '');
+    }));
+  }
+  if (added.length) {
+    sectionTitle(`+ Добавление (${added.length})`, ui.green);
+    modelGrid(added.map(id => ui.green(terminalText(id)) + (saved?.models.has(id) ? ui.yellow(' *') : '')));
+  }
+  if (edited.length) {
+    sectionTitle(`~ Параметры моделей (${edited.length})`, ui.yellow);
+    for (const { id, rows } of edited) {
+      write(`    ${ui.bold(terminalText(id))}`);
+      for (const row of rows) write(`      ${row}`);
+    }
+  }
+  const warnings = [];
+  if (before.extra.join('\n') !== next.extra.join('\n')) {
+    warnings.push('Изменятся дополнительные поля или комментарии в providers.ocx.');
+  }
+  if (manual) {
+    warnings.push('Файл изменён после последней записи.');
+    const marked = [...settings, ...edited.flatMap(item => item.rows)].some(row => stripAnsi(row).endsWith(' *'))
+      || added.some(id => saved?.models.has(id))
+      || removed.some(id => saved && (!saved.models.has(id) || ompFieldChanges(saved.models.get(id), before.models.get(id)).length));
+    if (marked) warnings.push(ui.yellow('* Ручная правка будет перезаписана.'));
+  }
+  if (before.models.size === next.models.size && !added.length && !removed.length
+    && [...before.models.keys()].join('\n') !== [...next.models.keys()].join('\n')) {
+    write('  Изменится порядок моделей.');
+  }
+  if (after && removed.length) {
+    const config = readTrimmedFile(path.join(path.dirname(file), 'config.yml'));
+    const roles = /^modelRoles: *\n((?:[ \t]+.*(?:\n|$))*)/m.exec(config)?.[1] || '';
+    for (const match of roles.matchAll(/^  ([\w-]+):\s*["']?ocx\/([^"'\s]+)["']?\s*$/gm)) {
+      if (removed.includes(match[2])) {
+        const label = `Роль ${match[1]} потеряет модель`;
+        const model = 'ocx/' + terminalText(match[2]);
+        const sep = visLen(label + model) + 5 < previewWidth() ? ' ' : '\n      ';
+        warnings.push(ui.red(label + sep + model));
+      }
+    }
+  }
+  if (warnings.length) {
+    sectionTitle('! Проверьте перед записью', ui.yellow);
+    for (const warning of warnings) write(`    ${warning}`);
+  }
+}
+
+function printChangePreview(changes, title = 'Apply preview') {
+  const modelFiles = changes.filter(c => c.client === 'omp' && path.basename(c.file) === 'models.yml');
+  if (modelFiles.length) {
+    if (title !== 'Apply preview') write(ui.bold('Восстановление'));
+    else if (!previewOnly) write(ui.cyan('Предпросмотр'));
+    for (const change of modelFiles) {
+      if (sameSnapshot(change.snapshot, change.after)) write(`  ${shortPath(change.file)} · без изменений`);
+      else printOmpPreview(change);
+    }
+    changes = changes.filter(change => !modelFiles.includes(change));
+    if (title === 'Apply preview' && !changes.some(change => change.client === 'omp')) {
+      write(ui.dim('  config.yml не изменится.'));
+    }
+    if (!changes.length) { write(''); return; }
+  }
   const width = termWidth();
   const fileWidth = width - 38;
   const fit = (value, size, keepEnd = true) => {
@@ -519,20 +754,20 @@ function printChangePreview(changes) {
   const row = (file, action, lines, note) => boxRow(width,
     ` ${padVis(file, fileWidth)}  ${padVis(action, 8)}  ${padVis(lines, 11)}  ${padVis(note, 7)} `);
   write('');
-  write(boxTop(width, 'Apply preview'));
+  write(boxTop(width, title));
   write(row(ui.bold('File'), ui.bold('Action'), ui.bold('+ / - lines'), ui.bold('Review')));
   for (const change of changes) {
     const { file, snapshot, after, manual } = change;
     const ids = new Map();
-    const diff = diffRecords(diffOps(previewText(snapshot, ids), previewText(after, ids)));
+    const diff = isCatalog(file) ? null : diffRecords(diffOps(previewText(snapshot, ids), previewText(after, ids)));
     change.diff = diff;
     const same = sameSnapshot(snapshot, after);
     const action = same ? ui.dim('KEEP') : after === null ? ui.red('DELETE') : snapshot === null ? ui.green('ADD') : ui.yellow('UPDATE');
-    const shortFile = file.startsWith(`${os.homedir()}${path.sep}`) ? `~${file.slice(os.homedir().length)}` : file;
-    write(row(fit(shortFile, fileWidth), action, `+${diff.added} / -${diff.removed}`, manual ? ui.yellow('manual') : ui.dim('—')));
+    const shortFile = shortPath(file);
+    write(row(fit(shortFile, fileWidth), action, diff ? `+${diff.added} / -${diff.removed}` : 'models', manual ? ui.yellow('manual') : ui.dim('—')));
   }
   write(boxBottom(width));
-  const keyWidth = 18;
+  const keyWidth = Math.min(36, Math.floor(width / 3));
   const valueWidth = Math.max(6, Math.floor((width - 13 - keyWidth) / 2));
   const show = (value) => String(value).replace(/<redacted#\d+>/g, '[redacted]');
   const entryRow = (delta, key, was, now, header = false) => {
@@ -542,11 +777,20 @@ function printChangePreview(changes) {
     return boxRow(width,
       ` ${color(padVis(delta, 1))}  ${wrap(padVis(fit(show(key), keyWidth), keyWidth))}  ${wasWrap(padVis(fit(show(was), valueWidth), valueWidth))}  ${wrap(padVis(fit(show(now), valueWidth), valueWidth))} `);
   };
-  for (const { file, snapshot, after, diff } of changes) {
+  for (const { file, client, snapshot, after, diff } of changes) {
     if (sameSnapshot(snapshot, after)) continue;
-    const shortFile = file.startsWith(`${os.homedir()}${path.sep}`) ? `~${file.slice(os.homedir().length)}` : file;
+    const shortFile = shortPath(file);
     write('');
-    write(boxTop(width, fit(shortFile, width - 10)));
+    const label = `${CLIENT_META[client].title} · ${shortFile}`;
+    if (isCatalog(file)) {
+      write(ui.bold(`  ${label}`));
+      printModelChanges(modelIndex(snapshotText(snapshot)), modelIndex(snapshotText(after)));
+      if (snapshot && after && snapshot.mode !== after.mode) {
+        write(`    permissions: ${snapshot.mode.toString(8)} → ${after.mode.toString(8)}`);
+      }
+      continue;
+    }
+    write(boxTop(width, fit(label, width - 6)));
     write(entryRow('Δ', 'Key', 'Was', 'Now', true));
     if (!diff.records.length) write(boxRow(width, ` ${ui.dim('No visible entry changes.')} `));
     for (const record of diff.records.slice(0, 16)) write(entryRow(record.delta, record.key, record.old, record.new));
@@ -560,12 +804,11 @@ function printChangePreview(changes) {
 }
 
 async function confirmOverwrite(conflicts, current, yes = false) {
-  write(ui.yellow(`  ! ${conflicts.length} file(s) contain manual edits; review the proposed result above.`));
-  const answer = yes || await promptContinue('Apply the changes shown above? [y/N] ');
+  const answer = yes || await promptContinue('Применить изменения поверх ручных правок');
   if (answer === null) {
     die(`Manual changes present and no interactive confirmation available; refusing to overwrite: ${conflicts.map((c) => c.file).join(', ')}`);
   }
-  if (!answer) die('Aborted at the overwrite prompt; no changes made');
+  if (!answer) die('Отменено. Файлы не изменены.');
   for (const conflict of conflicts) current.set(conflict.file, conflict.snapshot);
 }
 
@@ -581,7 +824,7 @@ async function withStateLock(action) {
   finally { fs.rmdirSync(lock); }
 }
 
-async function commitWrites(journal, yes = false) {
+async function commitWrites(journal, opts) {
   const original = structuredClone(journal);
   const current = new Map();
   const conflicts = [];
@@ -593,12 +836,16 @@ async function commitWrites(journal, yes = false) {
     // Manual edits are shown and confirmed before anything is written; a declined
     // prompt leaves the journal untouched, so the next run re-offers the same diff.
     const manual = Boolean(entry && journalDrift(snapshot, entry));
-    preview.push({ file, snapshot, after: change.after, manual });
+    preview.push({ file, client: change.client, snapshot, after: change.after, manual, baseline: entry?.after });
     if (manual) conflicts.push({ file, snapshot });
     else current.set(file, snapshot);
   }
   printChangePreview(preview);
-  if (conflicts.length) await confirmOverwrite(conflicts, current, yes);
+  if (opts.dryRun) return;
+  if (conflicts.length) await confirmOverwrite(conflicts, current, opts.yes);
+  else if (!opts.yes && preview.some(({ snapshot, after }) => !sameSnapshot(snapshot, after))) {
+    await confirmInTerminal('Применить показанные изменения?');
+  }
   for (const [file, change] of activeWrites) {
     const entry = journal.files[file];
     const before = current.get(file);
@@ -611,6 +858,7 @@ async function commitWrites(journal, yes = false) {
   try {
     for (const [file, change] of activeWrites) {
       if (!sameSnapshot(fileSnapshot(file), current.get(file))) die(`File changed during apply: ${file}`);
+      if (sameSnapshot(current.get(file), change.after)) continue;
       putSnapshot(file, change.after);
       changed.push(file);
     }
@@ -623,10 +871,23 @@ async function commitWrites(journal, yes = false) {
   }
 }
 
-function restoreClients(clients) {
+async function restoreClients(clients, opts) {
   const journal = loadJournal();
   const targets = Object.entries(journal.files).filter(([, entry]) => clients.includes(entry.client));
   const snapshots = targets.map(([file, entry]) => [file, entry, assertJournalCurrent(file, entry)]);
+  if (snapshots.length) {
+    printChangePreview(snapshots.map(([file, entry, snapshot]) => ({
+      file, client: entry.client, snapshot, after: entry.before,
+    })), 'Restore preview');
+    if (opts.dryRun) return;
+    await confirmInTerminal('Восстановить показанные файлы из журнала?');
+    for (const [file, , current] of snapshots) {
+      if (!sameSnapshot(fileSnapshot(file), current)) die(`File changed during restore: ${file}`);
+    }
+  } else {
+    for (const client of clients) info(`${client}: no saved baseline; no files changed`);
+    return;
+  }
   for (const [file, entry, current] of snapshots) {
     entry.previous = current;
     entry.after = entry.before;
@@ -750,22 +1011,74 @@ function requestContext(opts = {}) {
 async function hubJson(hub, endpoint, token, source, anthropic = true) {
   const headers = { Authorization: `Bearer ${token}`, 'x-opencodex-api-key': token, Accept: 'application/json' };
   if (anthropic) headers['anthropic-version'] = '2023-06-01';
-  let res;
-  try {
-    res = await fetch(`${hub}${endpoint}`, {
-      headers,
-      redirect: 'error',
-      signal: AbortSignal.timeout(15_000),
-    });
-  } catch {
-    die(`Hub ${endpoint}: request failed (network, redirect, or 15s timeout)`);
+  const catalog = endpoint === '/v1/catalog';
+  const timeout = catalog ? 45_000 : 15_000;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timer = setTimeout(() => controller.abort(), timeout);
+    const started = Date.now();
+    let received = 0;
+    let lastProgress = started;
+    let res;
+    let body;
+    try {
+      res = await fetch(`${hub}${endpoint}`, { headers, redirect: 'error', signal });
+      if (res.ok && catalog && res.body) {
+        // A slow but active download can take longer than the idle timeout.
+        timer.refresh();
+        const chunks = [];
+        for await (const chunk of res.body) {
+          if (!chunk.byteLength) continue;
+          timer.refresh();
+          received += chunk.byteLength;
+          // Match OpenCodex's MAX_REMOTE_CATALOG_BYTES after decompression.
+          if (received > 256 * 1024 * 1024) die('Hub /v1/catalog: каталог превышает 256 МиБ');
+          chunks.push(chunk);
+          const now = Date.now();
+          if (process.stderr.isTTY && now - lastProgress >= 10_000) {
+            process.stderr.write(`Каталог · получено ${Math.ceil(received / 1024)} КБ за ${Math.floor((now - started) / 1000)} с\n`);
+            lastProgress = now;
+          }
+        }
+        body = Buffer.concat(chunks, received).toString('utf8').replace(/^\uFEFF/, '');
+      } else if (res.ok) body = await res.text();
+    } catch (error) {
+      if (error instanceof Fatal) throw error;
+      const code = error.cause?.code;
+      const timedOut = signal.aborted || error.name === 'TimeoutError';
+      const transient = timedOut || res || ['ECONNRESET', 'ETIMEDOUT', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT'].includes(code);
+      const reason = timedOut && catalog ? `нет данных ${timeout / 1000} с, получено ${received} байт`
+        : timedOut ? `тайм-аут ${timeout / 1000} с`
+        : res ? 'загрузка ответа прервана' : 'ошибка подключения или перенаправление';
+      if (!attempt && transient) {
+        process.stderr.write(`Hub ${endpoint}: ${reason}. Повторяю запрос.\n`);
+        continue;
+      }
+      die(`Hub ${endpoint}: ${reason}. Хаб: ${hub}`);
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!res.ok) {
+      const detail = res.status === 401 ? 'Hub rejected the selected API key.'
+        : res.status === 403 ? 'The selected API key has no access to this endpoint.' : 'Hub request failed.';
+      die(`Hub ${endpoint}: HTTP ${res.status} — ${detail}\n  hub: ${hub}\n  key source: ${source} (value hidden)\n  ${res.status === 401 ? 'Check this key or update it with node ocx.mjs configure; lower-priority keys are not tried automatically.' : 'Check the Hub and selected key.'}`);
+    }
+    // Never echo the body or a parser message that could include credentials.
+    try { return JSON.parse(body); } catch (error) {
+      const empty = !body.trim();
+      const html = /^\s*<(?:!doctype\s+html|html\b)/i.test(body);
+      const truncated = !html && (empty || /unexpected end|unterminated string/i.test(error.message));
+      const reason = empty ? 'пустой ответ' : html ? 'получен HTML вместо JSON'
+        : truncated ? 'неполный JSON' : 'некорректный JSON';
+      const detail = `Hub ${endpoint}: ${reason} (HTTP ${res.status}, ${Buffer.byteLength(body)} байт)`;
+      if (!attempt && truncated) {
+        process.stderr.write(`${detail}. Повторяю запрос.\n`);
+        continue;
+      }
+      die(`${detail}. Хаб: ${hub}`);
+    }
   }
-  if (!res.ok) {
-    const detail = res.status === 401 ? 'Hub rejected the selected API key.'
-      : res.status === 403 ? 'The selected API key has no access to this endpoint.' : 'Hub request failed.';
-    die(`Hub ${endpoint}: HTTP ${res.status} — ${detail}\n  hub: ${hub}\n  key source: ${source} (value hidden)\n  ${res.status === 401 ? 'Check this key or update it with node ocx.mjs configure; lower-priority keys are not tried automatically.' : 'Check the Hub and selected key.'}`);
-  }
-  try { return await res.json(); } catch { die(`Hub ${endpoint}: invalid JSON`); }
 }
 
 // ---------------- claude settings.json env block ----------------
@@ -1611,13 +1924,314 @@ function warnCodexLaunchToken() {
 
 // ---------------- client detection ----------------
 
+// The installed CLI owns a connected machine. Only an absent CLI or an
+// explicit "disconnected" result allows standalone configuration.
+function runTool(binary, args, sync = false) {
+  let command = binary;
+  let argv = args;
+  if (IS_WIN && /\.(cmd|bat)$/i.test(binary)) {
+    // npm installs a batch shim on Windows. Do not pass shell syntax from
+    // either PATH or the connection identifier to cmd.exe.
+    if (/["%!^&|<>\r\n]/.test(binary) || args.some(arg => !/^[\w.:-]+$/.test(arg))) {
+      die('Unsafe CLI command path or connection identifier');
+    }
+    command = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe');
+    argv = ['/d', '/v:off', '/s', '/c', `""${binary}" ${args.join(' ')}"`];
+  }
+  return spawnSync(command, argv, {
+    encoding: 'utf8', windowsHide: true, windowsVerbatimArguments: command !== binary,
+    stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 8 * 1024 * 1024,
+    // Never kill a running sync midway through its own transaction.
+    ...(sync ? {} : { timeout: 15000 }),
+  });
+}
+
+function ocxJson(binary, args) {
+  const result = runTool(binary, [...args, '--json']);
+  if (!result.error && result.status === 0) {
+    try { return JSON.parse(result.stdout); } catch { /* fail closed */ }
+  }
+  die(`Не удалось проверить ocx. Выполните ocx ${args.join(' ')} --json. Прямая запись отключена.`);
+}
+
+function detectOcx() {
+  const binary = findOnPath('ocx');
+  if (!binary) return null;
+  if (fs.realpathSync(binary) === fs.realpathSync(process.argv[1])) return null;
+  const status = ocxJson(binary, ['connect', 'status']);
+  if (status?.state === 'disconnected') return null;
+  if (status?.state !== 'connected' || !Array.isArray(status.selectedClients)
+    || !status.selectedClients.every(id => typeof id === 'string' && /^[a-z0-9-]+$/.test(id))) {
+    die('Подключение ocx не подтверждено. Проверьте ocx connect status. Файлы не изменены.');
+  }
+  if (status.transport && !['link', 'hub'].includes(status.transport)) die('Неизвестный тип подключения ocx.');
+  const link = status.transport === 'link' || Boolean(status.link);
+  const identity = link ? status.link?.linkId : status.apiKeyId;
+  const flag = link ? '--expect-link' : '--expect-hub-key';
+  return { binary, hub: validateHub(status.serverUrl), clients: status.selectedClients,
+    synced: status.catalogSyncedAt, flag, identity };
+}
+
+function syncTime(value) {
+  return typeof value === 'string' && Number.isFinite(Date.parse(value))
+    ? new Date(value).toLocaleString('ru-RU') : 'нет данных';
+}
+
+function nativeOverview(native) {
+  write(ui.bold('OpenCodex · подключён к хабу'));
+  write(`  Хаб                 ${native.hub}`);
+  write(`  Клиенты ocx         ${native.clients.join(', ') || 'нет'}`);
+  write(`  Каталог обновлён    ${syncTime(native.synced)}`);
+}
+
+const isCatalog = file => ['opencodex-catalog.json', 'gateway-models.json'].includes(path.basename(file));
+
+function modelIndex(text) {
+  if (!text) return new Map();
+  try {
+    const models = JSON.parse(text).models;
+    if (!Array.isArray(models)) return null;
+    const index = new Map();
+    for (const row of models) {
+      const id = row?.slug || row?.id;
+      if (typeof id !== 'string') return null;
+      index.set(id, crypto.createHash('sha256').update(JSON.stringify(row)).digest('hex'));
+    }
+    return index;
+  } catch { return null; }
+}
+
+function printModelChanges(before, after) {
+  if (!before || !after) return write('    Каталог изменён. Не удалось сравнить модели.');
+  const kept = [...before.keys()].filter(id => after.has(id) && before.get(id) === after.get(id));
+  modelSummary(before.size, after.size, kept.length);
+  for (const [label, ids, color] of [
+    ['+ добавлены', [...after.keys()].filter(id => !before.has(id)), ui.green],
+    ['− удалены', [...before.keys()].filter(id => !after.has(id)), ui.red],
+    ['~ изменены', [...after.keys()].filter(id => before.has(id) && before.get(id) !== after.get(id)), ui.yellow],
+  ]) {
+    if (!ids.length) continue;
+    sectionTitle(`${label} (${ids.length})`, color);
+    modelGrid(ids.map(id => color(terminalText(id))));
+  }
+}
+
+// Observe known paths only. ocx owns the writes and its own journal. Never
+// render arbitrary native config values or forward raw CLI diagnostics.
+function observedPaths(clients) {
+  const paths = [catalogPathForCodex()];
+  if (clients.includes('codex')) paths.push(codexConfigPath(), path.join(codexHome(), 'opencodex.config.toml'), path.join(codexHome(), 'models_cache.json'));
+  if (clients.includes('claude')) paths.push(path.join(claudeHome(), 'settings.json'), path.join(claudeHome(), 'cache', 'gateway-models.json'));
+  if (clients.includes('claude-desktop')) paths.push(path.join(DESKTOP_PROFILE_DIR(), '_meta.json'));
+  if (clients.includes('grok')) paths.push(path.join(grokHome(), 'config.toml'));
+  if (clients.includes('omp')) paths.push(...['models.yml', 'config.yml'].map(name => path.join(ompAgentDir(ompHome()), name)));
+  return paths;
+}
+
+// Compare only known keys. In particular, a changed Claude token is visible
+// as a field name, without exposing either value.
+function trackedFields(file, bytes) {
+  const fields = new Map();
+  if (path.basename(file) === 'settings.json') {
+    try {
+      const settings = JSON.parse(bytes.toString('utf8'));
+      for (const key of CLAUDE_MANAGED_ENV_KEYS) {
+        const value = settings?.env?.[key];
+        if (typeof value === 'string') fields.set(key, crypto.createHash('sha256').update(value).digest('hex'));
+      }
+    } catch { /* the file change is still reported */ }
+  } else if (file === codexConfigPath() || path.basename(file) === 'opencodex.config.toml') {
+    for (const line of bytes.toString('utf8').split(/\r?\n/)) {
+      if (/^\s*\[/.test(line)) break;
+      const match = /^\s*(model|model_provider|model_catalog_json|model_reasoning_effort)\s*=\s*(.+)$/.exec(line);
+      if (match) fields.set(match[1], match[2]);
+    }
+  }
+  return fields;
+}
+
+function observe(file) {
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > 32 * 1024 * 1024) return undefined;
+    const bytes = fs.readFileSync(file);
+    return { fields: trackedFields(file, bytes), hash: crypto.createHash('sha256').update(bytes).digest('hex'), mode: stat.mode & 0o777,
+      models: isCatalog(file) ? modelIndex(bytes.toString('utf8')) : null };
+  } catch (error) { return error.code === 'ENOENT' ? null : undefined; }
+}
+
+function printObservedFiles(paths) {
+  const width = termWidth();
+  write('');
+  write(boxTop(width, 'Файлы для сравнения'));
+  for (const file of paths) {
+    let status = 'нет файла';
+    try {
+      const stat = fs.lstatSync(file);
+      status = stat.isFile() ? `${Math.ceil(stat.size / 1024)} КБ` : 'пропуск';
+      if (isCatalog(file)) {
+        const count = observe(file)?.models?.size;
+        if (count !== undefined) status = `моделей: ${count}`;
+      }
+    } catch (e) { if (e.code !== 'ENOENT') status = 'нет доступа'; }
+    const name = shortPath(file);
+    const room = width - 21;
+    write(boxRow(width, `  ${padVis(name.length > room ? '…' + name.slice(1 - room) : name, room)}  ${ui.dim(status)}`));
+  }
+  write(boxBottom(width));
+}
+
+// OMP with its own providers owns its discovery cache. No hub requests,
+// provider creation, API key lookup or YAML changes are needed.
+function localOmp(native, requireBinary = false) {
+  if (native?.clients.includes('omp')) return null;
+  const binary = findOnPath('omp');
+  if (!native) {
+    const file = path.join(ompAgentDir(ompHome()), 'models.yml');
+    const text = readTrimmedFile(file);
+    const range = findYamlChildRange(splitYamlLines(text), 'providers', OMP_PROVIDER);
+    if (range.childStart >= 0) return null; // Existing standalone hub setup.
+    if (requireBinary && !binary && text) die('Не найден omp в PATH. Конфигурация провайдеров оставлена без изменений.');
+  }
+  return binary;
+}
+
+function readOmpCatalog(binary, action) {
+  const result = runTool(binary, ['models', action, '--json'], action === 'refresh');
+  if (result.error || result.status !== 0) die(`Не удалось выполнить omp models ${action}. Проверьте подключение провайдеров OMP.`);
+  let rows;
+  try { rows = JSON.parse(result.stdout).models; } catch { /* handled below */ }
+  if (!Array.isArray(rows) || rows.some(row => typeof row?.provider !== 'string' || typeof row.id !== 'string')) {
+    die(`Не удалось прочитать результат omp models ${action} --json.`);
+  }
+  const groups = new Map();
+  for (const row of rows) {
+    if (!groups.has(row.provider)) groups.set(row.provider, new Map());
+    groups.get(row.provider).set(row.id, JSON.stringify(row));
+  }
+  return groups;
+}
+
+const modelTotal = groups => [...groups.values()].reduce((total, models) => total + models.size, 0);
+
+async function refreshOmp(binary, opts) {
+  write(ui.bold('Oh My Pi · модели текущих провайдеров'));
+  if (opts.dryRun) {
+    write('  omp models refresh · только каталог, без изменения YAML и ролей');
+    return;
+  }
+  if (!opts.yes) await confirmInTerminal('Обновить модели OMP');
+  const before = readOmpCatalog(binary, 'ls');
+  write(ui.dim('  Обновляю каталог OMP…'));
+  const after = readOmpCatalog(binary, 'refresh');
+  write(`  Чат-модели: ${modelTotal(before)} → ${modelTotal(after)}  ·  Провайдеры: ${before.size} → ${after.size}`);
+  let changes = 0;
+  for (const name of new Set([...before.keys(), ...after.keys()])) {
+    const prev = before.get(name) || new Map();
+    const next = after.get(name) || new Map();
+    if (prev.size === next.size && [...prev].every(([id, value]) => next.get(id) === value)) continue;
+    changes++;
+    write(ui.bold('  ' + name.replace(/[\x00-\x1f\x7f-\x9f]/g, '').slice(0, 80)));
+    printModelChanges(prev, next);
+  }
+  if (!changes) write(ui.green('  Каталог актуален. Изменений нет.'));
+}
+
+async function connectedMenu(native, opts) {
+  const omp = localOmp(native);
+  const clients = native.clients.map(id => CLIENT_META[id]?.title || id).join(' + ');
+  write(`\n  ${ui.bold(native.hub)}  ·  каталог: ${syncTime(native.synced)}\n`);
+  const actions = [`${clients || 'Хаб'}  ·  ocx sync`];
+  if (omp) actions.push('Oh My Pi  ·  только модели', 'Обновить оба каталога');
+  const choice = await chooseAction(actions, 'Синхронизация');
+  if (choice < 0) return write('Отменено. Файлы не изменены.');
+  if (choice !== 1) await nativeSync(native, { ...opts, yes: true, fromMenu: true });
+  if (choice !== 0) await refreshOmp(omp, { ...opts, yes: true });
+}
+
+async function nativeSync(native, opts) {
+  if (!opts.fromMenu) nativeOverview(native);
+  const explicitHub = opts.hub || process.env.OCX_HUB;
+  if (explicitHub && validateHub(explicitHub) !== native.hub) {
+    die('Указанный хаб отличается от подключения ocx. Синхронизация отменена.');
+  }
+  const outside = opts.client.filter(id => !native.clients.includes(id));
+  if (outside.length) die(`В подключение ocx не входят: ${outside.join(', ')}. Проверьте ocx connect status. Файлы не изменены.`);
+  const { binary, flag, identity } = native;
+  if (typeof identity !== 'string' || !/^[a-zA-Z0-9_.:][a-zA-Z0-9_.:-]{0,255}$/.test(identity)) {
+    die('Нет корректного идентификатора подключения. Проверьте ocx connect status.');
+  }
+  const capabilities = ocxJson(binary, ['capabilities']);
+  const sync = Array.isArray(capabilities?.capabilities) && capabilities.capabilities.find(item => item?.invocation === 'ocx sync');
+  if (!Array.isArray(sync?.flags) || !sync.flags.some(f => f?.name === flag)) die(`Обновите ocx для безопасной синхронизации (${flag}).`);
+  if (!opts.fromMenu) write(ui.cyan('\n  ocx sync · всё подключение, без принудительной перезаписи'));
+  const paths = observedPaths(native.clients);
+  if (opts.dryRun) {
+    printObservedFiles(paths);
+    return;
+  }
+  if (opts.client.length && native.clients.some(id => !opts.client.includes(id)) && !opts.yes && (!realTty || process.env.OCX_NONINTERACTIVE)) {
+    die('ocx sync обновляет всё подключение. Для этого используйте команду sync.');
+  }
+  if (!opts.yes) await confirmInTerminal('Синхронизировать всё подключение через ocx');
+  const before = paths.map(observe);
+  write('\n  Запускаю ocx sync…');
+  const result = runTool(binary, ['sync', flag, identity], true);
+  let changed = 0;
+  let unknown = 0;
+  for (const [i, file] of paths.entries()) {
+    const old = before[i];
+    const now = observe(file);
+    if (old === undefined || now === undefined) {
+      write(ui.yellow(`  ? Не удалось сравнить ${shortPath(file)}`));
+      unknown++;
+      continue;
+    }
+    if (old?.hash === now?.hash && old?.mode === now?.mode) continue;
+    changed++;
+    write(`  ${!old ? '+ создан' : !now ? '− удалён' : '~ изменён'}  ${shortPath(file)}`);
+    if (isCatalog(file)) printModelChanges(old ? old.models : new Map(), now ? now.models : new Map());
+    if (old && now) {
+      const keys = new Set([...old.fields.keys(), ...now.fields.keys()]);
+      for (const key of keys) {
+        if (old.fields.get(key) === now.fields.get(key)) continue;
+        write(`    ${!old.fields.has(key) ? '+' : !now.fields.has(key) ? '−' : '~'} ${key}`);
+      }
+      if (old.mode !== now.mode) write(`    Права: ${old.mode.toString(8)} → ${now.mode.toString(8)}`);
+    }
+  }
+  write(`  Проверено файлов: ${paths.length - unknown} · изменено: ${changed}`);
+  for (const match of (result.stderr || '').matchAll(/^Route to ([a-z0-9-]+): ([a-z_]+)\.$/gm)) {
+    write(ui.yellow(`  ${match[1]} · ${match[2]}`));
+  }
+  if (result.error || result.status !== 0) {
+    die(result.status === 5 ? 'Подключение изменилось или занято. Проверьте ocx connect status.'
+      : `Ошибка ocx sync (${result.status ?? 'запуск'}). Проверьте ocx connect status. Прямая запись отключена.`);
+  }
+  if (/\bstale\b|last-known-good/i.test(result.stdout)) {
+    write(ui.yellow('Хаб недоступен. ocx использовал сохранённый каталог.'));
+  } else write(ui.green('Синхронизация через ocx завершена.'));
+}
+
+function shortPath(file) {
+  return (file.startsWith(`${os.homedir()}${path.sep}`) ? `~${file.slice(os.homedir().length)}` : file)
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, '');
+}
+
+async function confirmInTerminal(question) {
+  if (await promptContinue(question) === false) die('Отменено. Файлы не изменены.');
+}
+
 function findOnPath(name) {
   const dirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
-  const candidates = IS_WIN ? [name, `${name}.cmd`, `${name}.exe`, `${name}.bat`] : [name];
+  const candidates = IS_WIN ? [`${name}.exe`, `${name}.cmd`, `${name}.bat`, name] : [name];
   for (const dir of dirs) {
     for (const cand of candidates) {
       try {
-        if (fs.statSync(path.join(dir, cand)).isFile()) return cand;
+        const file = path.resolve(dir, cand);
+        if (!fs.statSync(file).isFile()) continue;
+        if (!IS_WIN) fs.accessSync(file, fs.constants.X_OK);
+        return file;
       } catch { /* keep scanning */ }
     }
   }
@@ -1717,7 +2331,18 @@ function managedClientActive(client) {
   return Object.values(loadJournal().files).some((entry) => entry.client === client);
 }
 
-function cmdStatus(opts) {
+function cmdStatus(opts, native) {
+  if (native) {
+    nativeOverview(native);
+    const entry = path.relative(process.cwd(), process.argv[1]);
+    write(`  Предпросмотр        node ${entry} sync --dry-run`);
+    write(`  Обновление          node ${entry} sync`);
+    const omp = localOmp(native);
+    if (omp) write(`  Модели OMP          node ${entry} apply --client omp`);
+    for (const id of opts.client) write(`client=${id} managed=${native.clients.includes(id) ? 'ocx' : id === 'omp' && omp ? 'omp' : 'outside-connection'}`);
+    return;
+  }
+  write(ui.bold('Автономный режим · файлы и журнал ocx.mjs'));
   const { hub, saved, ompApi } = resolveConnection(opts);
   write(`connection: ${saved.hub ? 'configured' : 'not configured'}`);
   write(`hub: ${hub}`);
@@ -1735,6 +2360,11 @@ function cmdStatus(opts) {
 }
 
 function printApplyReport(hub, source, files, clients, modelCounts) {
+  if (clients.length === 1 && clients[0] === 'omp') {
+    const count = files.filter(item => item.state !== 'same').length;
+    info(`Oh My Pi · моделей: ${modelCounts.omp} · файлов изменено: ${count}`);
+    return;
+  }
   info(`OCX configuration  |  applied`);
   info(`  Hub          ${hub}`);
   info(`  Key source   ${source} (value hidden)`);
@@ -1748,20 +2378,34 @@ function printApplyReport(hub, source, files, clients, modelCounts) {
 
 
 
-async function cmdToggle(opts, enabled) {
+async function cmdToggle(opts, enabled, native) {
   if (!opts.client.length) die('apply/restore require at least one --client');
   const unique = [...new Set(opts.client)];
   if (!unique.every((client) => NATIVE_CLIENTS.includes(client))) die('Unsupported client');
+  const omp = enabled && unique.includes('omp') ? localOmp(native, true) : null;
+  if (native && !enabled && unique.includes('omp') && !native.clients.includes('omp')) {
+    die('Обновление моделей OMP не меняет YAML. Восстановление старого журнала пропущено.');
+  }
+  if (omp) {
+    const others = unique.filter(id => id !== 'omp');
+    if (others.length) {
+      await cmdToggle({ ...opts, client: others }, true, native);
+    }
+    return refreshOmp(omp, opts);
+  }
+  if (native && enabled) return nativeSync(native, opts);
+  if (native && unique.some(id => native.clients.includes(id))) {
+    die('Этими клиентами управляет ocx. Локальное восстановление из журнала ocx.mjs заблокировано.');
+  }
   let report;
-  await withStateLock(async () => {
+  const run = async () => {
     if (!enabled) {
-      restoreClients(unique);
+      await restoreClients(unique, opts);
       return;
     }
     const context = requestContext(opts);
     const { hub, token, ompApi } = context;
-    info(`OCX configuration  |  checking Hub ${hub}`);
-    info(`  Key source   ${context.source} (value hidden)`);
+    info(`Хаб · ${hub}`);
     if (unique.includes('omp')) validateOmpApi(ompApi);
     const common = unique.some((client) => ['codex', 'grok', 'omp'].includes(client)) ? await readHubCatalog(context) : null;
     if (unique.includes('codex') && (!Array.isArray(common.data?.models) || !common.data.models.length)) {
@@ -1816,13 +2460,15 @@ async function cmdToggle(opts, enabled) {
         file, client: change.client,
         state: !fs.existsSync(file) ? 'created' : sameSnapshot(fileSnapshot(file), change.after) ? 'same' : 'updated',
       }));
-      await commitWrites(journal, opts.yes === true);
+      await commitWrites(journal, opts);
       report = { hub, source: context.source, files, modelCounts };
     } finally {
       activeWrites = null;
       activeClient = null;
     }
-  });
+  };
+  if (opts.dryRun) return run();
+  await withStateLock(run);
   if (enabled) {
     printApplyReport(report.hub, report.source, report.files, unique, report.modelCounts);
     if (unique.includes('codex')) warnCodexLaunchToken();
@@ -1890,22 +2536,22 @@ function gatherClients(opts) {
   const items = [];
   for (const id of NATIVE_CLIENTS) {
     const installed = clientInstalled(id);
-    let note = 'не найден';
     let kind = 'missing';
+    const independent = id === 'omp' && installed && localOmp(null);
     if (installed) {
-      const active = managedClientActive(id);
-      if (id === 'omp' && connected) {
+      if (independent) {
+        kind = 'local';
+      } else if (id === 'omp' && connected) {
         const present = ompHomes().some((home) => ompHubPresent(path.join(ompAgentDir(home), 'models.yml'), hub));
-        note = present ? 'desired=on' : 'desired=off';
         kind = present ? 'on' : 'off';
       } else {
-        note = active ? 'desired=on' : 'desired=off';
-        kind = active ? 'on' : 'off';
+        kind = managedClientActive(id) ? 'on' : 'off';
       }
     }
-    items.push({ id, installed, note, kind, title: CLIENT_META[id].title, detail: installed ? clientDetail(id) : CLIENT_META[id].blurb });
+    const detail = independent ? 'только модели' : installed ? clientDetail(id) : 'не установлен';
+    items.push({ id, installed, kind, title: CLIENT_META[id].title, detail });
   }
-  return { items, connection: connected ? 'connected' : 'not configured', hub, catalog: { count: 0, combos: [] } };
+  return { items, hub };
 }
 
 class Screen {
@@ -1914,9 +2560,7 @@ class Screen {
   clear() {
     if (!this.lines) return;
     const s = this.stream;
-    s.write(`\x1b[${this.lines - 1}A`);
-    for (let i = 0; i < this.lines; i++) s.write(`\x1b[2K${i < this.lines - 1 ? '\x1b[1B' : ''}`);
-    s.write('\x1b[1G');
+    s.write('\r\x1b[2K' + '\x1b[1A\x1b[2K'.repeat(this.lines - 1));
     this.lines = 0;
   }
 
@@ -2008,12 +2652,6 @@ function statusBadge(kind) {
   return ui.dim(' — ');
 }
 
-function connBadge(state) {
-  if (state === 'connected') return ui.green('connected');
-  if (state === 'unavailable') return ui.yellow('unavailable');
-  return ui.yellow(String(state || 'unknown'));
-}
-
 function interactiveMenu(gathered, opts) {
   return new Promise((resolve) => {
     const screen = new Screen(process.stdout);
@@ -2033,7 +2671,8 @@ function interactiveMenu(gathered, opts) {
     const wantMouse = realTty;
     let probeTimer = null;
     const actions = [
-      { id: 'apply', label: 'Применить настройки Hub', mark: '✓' },
+      { id: 'apply', label: 'Применить после просмотра', mark: '✓' },
+      { id: 'preview', label: 'Показать изменения без записи', mark: '≡' },
       { id: 'restore', label: 'Восстановить исходные настройки', mark: '↩' },
       { id: 'cancel', label: 'Отмена', mark: '✕' },
     ];
@@ -2041,12 +2680,10 @@ function interactiveMenu(gathered, opts) {
 
     function checkboxFrame() {
       const width = termWidth();
-      const cat = gathered.catalog || { count: 0, combos: [] };
-      const comboBit = cat.combos.length ? ` · combos ${cat.combos.join(', ')}` : '';
       const lines = [
         boxTop(width, 'OCX  клиенты'),
         boxRow(width, `  hub   ${gathered.hub}`),
-        boxRow(width, `  ${connBadge(gathered.connection)}  ·  catalog ${cat.count} visible${comboBit}`),
+        boxRow(width, '  Автономный режим · изменения с журналом'),
         boxRow(width, ''),
       ];
       layout.item0 = lines.length;
@@ -2056,7 +2693,8 @@ function interactiveMenu(gathered, opts) {
           ? (checked.has(i) ? ui.green('●') : ui.dim('○'))
           : ui.dim('·');
         const title = padVis(it.title, 16);
-        const body = ` ${cursor}${mark} ${title} ${statusBadge(it.kind)}  ${ui.dim(it.detail)}`;
+        const detail = String(it.detail).replace(/[\x00-\x1f\x7f-\x9f]/g, '').slice(0, width - 30);
+        const body = ` ${cursor}${mark} ${title} ${statusBadge(it.kind)}  ${ui.dim(detail)}`;
         lines.push(boxRow(width, body, { invert: i === focus }));
       });
       lines.push(boxRow(width, ''));
@@ -2229,7 +2867,7 @@ async function runInteractiveMenu(opts) {
   const gathered = gatherClients(opts);
   if (!gathered.items.some((it) => it.installed)) {
     write('No supported AI clients (codex, claude, claude-desktop, grok, omp) were detected on this machine.');
-    cmdStatus(opts);
+    cmdStatus(opts, null);
     return;
   }
   const result = await interactiveMenu(gathered, opts);
@@ -2239,11 +2877,10 @@ async function runInteractiveMenu(opts) {
     return;
   }
   opts.client = result.chosen;
-  write(result.action === 'apply'
-    ? `Applying OCX integration for: ${result.chosen.join(', ')}`
-    : `Restoring native configuration for: ${result.chosen.join(', ')}`);
-  await cmdToggle(opts, result.action === 'apply');
-  write(`log: ${logFilePath()}`);
+  opts.dryRun = result.action === 'preview';
+  previewOnly = opts.dryRun;
+  await cmdToggle(opts, result.action !== 'restore', detectOcx());
+  if (opts.dryRun) write('Предпросмотр завершён. Файлы не изменены.');
 }
 
 // ---------------- CLI ----------------
@@ -2292,7 +2929,7 @@ function parseArgs(argv) {
   let i = 0;
   while (i < argv.length) {
     const arg = argv[i];
-    if (!commandSeen && ['status', 'apply', 'restore', 'help', 'models', 'configure'].includes(arg)) {
+    if (!commandSeen && ['status', 'sync', 'apply', 'restore', 'help', 'models', 'configure'].includes(arg)) {
       opts.command = arg;
       commandSeen = true;
       i += 1;
@@ -2309,6 +2946,7 @@ function parseArgs(argv) {
       case '--client': opts.client.push(mapClient(value())); break;
       case '--omp-api': opts.ompApi = value(); break;
       case '--token-stdin': opts.tokenStdin = true; break;
+      case '--dry-run': opts.dryRun = true; break;
       case '-y': case '--yes': opts.yes = true; break;
       default:
         die('Unknown option or argument; run help. API keys are accepted only via hidden input, stdin, or environment.');
@@ -2316,6 +2954,8 @@ function parseArgs(argv) {
     i += 1;
   }
   if (opts.yes && opts.command !== 'apply') die('-y/--yes is apply-only');
+  if (opts.dryRun && !['apply', 'restore', 'sync'].includes(opts.command)) die('--dry-run requires apply, restore or sync');
+  if (opts.command === 'sync' && opts.client.length) die('sync covers the whole ocx connection. Omit --client.');
   if (opts.command !== 'configure' && (opts.ompApi !== undefined || opts.tokenStdin)) {
     die('--omp-api and --token-stdin are configure-only options');
   }
@@ -2329,19 +2969,26 @@ function usage() {
   node ocx.mjs configure [--hub URL] [--omp-api openai-responses|anthropic-messages] [--token-stdin]
   node ocx.mjs status [--hub URL] [--client codex|claude-code|claude|claude-desktop|grok|omp]
   node ocx.mjs models [--hub URL]
-  node ocx.mjs apply --client <id> [--client <id> ...] [--hub URL] [-y|--yes]
-  node ocx.mjs restore --client <id> [--client <id> ...]
+  node ocx.mjs sync [--dry-run]
+  node ocx.mjs apply --client <id> [--client <id> ...] [--hub URL] [-y|--yes] [--dry-run]
+  node ocx.mjs restore --client <id> [--client <id> ...] [--dry-run]
+
+Connected clients: sync and apply use ocx sync for the entire connection.
+Independent OMP: apply --client omp runs omp models refresh without editing YAML.
+In the terminal, Enter applies the highlighted action. Esc cancels.
+--dry-run shows the scope without running sync. Actual changes are reported after ocx runs.
+Standalone: apply and restore preview file changes. --dry-run skips writes and prompts.
 
 configure uses hidden key input in a TTY; redirected keys require --token-stdin.
 Without key input, the saved key is unchanged. Keys are never accepted as arguments.
-OMP defaults to openai-responses; configure without --omp-api preserves the saved choice.
+Standalone OMP hub settings default to openai-responses. Configure without --omp-api preserves the saved choice.
 Use configure --omp-api anthropic-messages to select the Messages API explicitly.
-Codex requires OCX_API_TOKEN in its launch environment (env_key); no OpenCodex binary is needed.
+Standalone Codex requires OCX_API_TOKEN in its launch environment (env_key).
 restore uses the existing byte-and-mode journal, without a key or network access.
 apply previews current → proposed changes: a file table (File, Action, +/- lines), then per-file
 entry tables (Δ, Key, Was, Now) with secret values masked; ~ changed, - deleted, + added.
 Manual edits are flagged separately and require confirmation before any write (CLI and menu).
-Use apply -y/--yes to skip only this confirmation; the preview is still printed.
+Use apply -y/--yes to accept the shown scope and skip prompts. Native conflicts are never forced.
 Without an interactive terminal, manual changes abort apply unless -y/--yes is passed; restore remains strict.
 OMP imports base models and reasoning capabilities from /v1/models, enriched by /v1/catalog.
 Claude client aliases and pinned --effort/--fast variants are excluded; judge settings are preserved.
@@ -2361,19 +3008,27 @@ Env:
 }
 
 async function main() {
-  flog(`=== ocx.mjs platform=${process.platform}`);
+  previewOnly = process.argv.slice(2).includes('--dry-run');
   const noArgs = process.argv.length <= 2;
   const opts = parseArgs(process.argv.slice(2));
+  const native = ['status', 'sync', 'apply', 'restore'].includes(opts.command) ? detectOcx() : null;
+  if (opts.dryRun) write(ui.cyan('Предпросмотр · без записи'));
   switch (opts.command) {
     case 'help': usage(); return;
     case 'configure': await cmdConfigure(opts); return;
     case 'status':
-      if (noArgs && isInteractive()) { await runInteractiveMenu(opts); return; }
-      cmdStatus(opts);
+      if (noArgs && isInteractive()) {
+        if (native) return realTty ? connectedMenu(native, opts) : cmdStatus(opts, native);
+        return runInteractiveMenu(opts);
+      }
+      cmdStatus(opts, native);
       return;
     case 'models': await cmdModels(opts); return;
-    case 'apply': await cmdToggle(opts, true); return;
-    case 'restore': await cmdToggle(opts, false); return;
+    case 'sync':
+      if (!native) die('Нет активного подключения ocx. Для автономной настройки используйте apply --client <id>.');
+      return nativeSync(native, opts);
+    case 'apply': return cmdToggle(opts, true, native);
+    case 'restore': return cmdToggle(opts, false, native);
     default: die(`unknown command: ${opts.command}`);
   }
 }

@@ -3,9 +3,8 @@
 # ocx CLI — connect Codex CLI, Claude Code, Claude Desktop, Grok Build and Oh My Pi to an OpenCodex hub
 
 [`bin/ocx.mjs`](../bin/ocx.mjs) configures AI coding clients on your workstation to use a running
-OpenCodex hub (for example the [opencodex-docker](../README.en.md) container). It downloads the hub's
-model catalog with your data-plane key and writes the matching settings into each client's own
-config files. Every write is journaled, so `restore` puts the original files back.
+OpenCodex hub (for example the [opencodex-docker](../README.en.md) container). When the installed `ocx` is connected, it owns synchronization.
+In standalone mode the script downloads the catalog using your key and journals the original files.
 
 - Single file, no dependencies, no build step. Needs **Node.js ≥ 18** (built-in `fetch`).
 - Linux, macOS, Windows and WSL (on WSL it also updates the Windows-side client homes it finds).
@@ -19,6 +18,44 @@ node ocx.mjs --help
 ```
 
 Or from a clone: `node bin/ocx.mjs --help`. On Unix you can also `chmod +x ocx.mjs && ./ocx.mjs`.
+
+## When ocx is connected
+
+```bash
+node ocx.mjs status
+node ocx.mjs sync --dry-run
+node ocx.mjs sync
+```
+
+Run `node ocx.mjs` in a terminal. The script checks `ocx connect status --json` and shows
+the hub, the last catalog update and available actions. Use ↑↓ to select an action,
+**Enter** to run it and **Esc** to cancel. A bare invocation without a terminal shows status.
+
+- **Codex and Claude Code** refresh together via `ocx sync` when included in the connection.
+- **Oh My Pi** with independent providers runs `omp models refresh --json` to update only the
+  catalog. The report shows chat model counts before and after, with changes by provider.
+  YAML files, keys and roles stay intact. Run `node ocx.mjs apply --client omp` for OMP alone.
+- **Refresh both catalogs** runs `ocx sync` first and refreshes OMP afterwards.
+  When OMP belongs to the hub connection, the shared `ocx sync` handles it.
+
+`sync --dry-run` shows the scope and skips the sync. The native `ocx sync` determines the
+actual changes. Afterwards the script compares the listed files it can read, reports model
+changes and names known Codex and Claude Code settings that changed. The report covers
+only those paths. The script flags a cached catalog when ocx reports the hub was unavailable.
+
+- For connected clients, `apply` invokes `ocx sync` for the **whole connection**. When selecting a subset without
+  a TTY, use `sync` or accept that scope with `apply -y`. This never forces native conflicts.
+- The script pins the connection via `--expect-hub-key` or `--expect-link`. An unsupported
+  CLI, a conflicting `--hub` or `OCX_HUB`, an unknown hub client or an ambiguous
+  status stops the command. Errors never trigger direct writes as a fallback.
+- `restore` uses the standalone journal and protects connected clients. `configure` and
+  `models` still use the script's separate settings.
+
+## Standalone mode
+
+When ocx is absent or reports `disconnected`, use a key and choose individual clients.
+`apply --dry-run` and `restore --dry-run` preview changes without writing files or the journal.
+In a terminal the script asks for confirmation before writing.
 
 ## Point it at your hub
 
@@ -45,7 +82,7 @@ then `~/.opencodex/service-api-token` (also the Windows profile on WSL).
 A missing, unreadable or empty explicit key file aborts without falling back to another key.
 `configure` saves the key only in its own `api-key` with mode `0600`; it does not change client files.
 
-## Commands
+## Standalone commands
 
 | Command | What it does |
 |---|---|
@@ -53,8 +90,8 @@ A missing, unreadable or empty explicit key file aborts without falling back to 
 | `node ocx.mjs status [--client <id> ...]` | Read-only: hub URL, which clients are installed, which are managed by ocx, which files exist. |
 | `node ocx.mjs configure [--hub <url>] [--omp-api <api>] [--token-stdin]` | Saves connection and OMP API; hidden key input in a TTY, explicit stdin input otherwise. |
 | `node ocx.mjs models` | Lists the hub catalog (`GET /v1/catalog`): id, context window, kind (native / routed / combo), name. |
-| `node ocx.mjs apply --client <id> [...] [-y]` | Fetches the catalog and writes hub settings into the chosen clients. `-y` / `--yes` confirms overwriting manual edits without a TTY; the preview is still printed. |
-| `node ocx.mjs restore --client <id> [...]` | Restores the files saved before the first `apply` for those clients. |
+| `node ocx.mjs apply --client <id> [...] [-y] [--dry-run]` | Fetches the catalog and writes hub settings into the chosen clients. `-y` / `--yes` confirms overwriting manual edits without a TTY; the preview is still printed. |
+| `node ocx.mjs restore --client <id> [...] [--dry-run]` | Restores the files saved before the first `apply` for those clients. |
 | `node ocx.mjs help` / `--help` / `-h` | Usage. |
 
 Client ids: `codex`, `claude` (alias `claude-code`), `claude-desktop`, `grok`, `omp`.
@@ -65,7 +102,7 @@ Global option: `--hub <url>`. `--omp-api` and `--token-stdin` are configure-only
 | Client | Files (default locations) | Notes |
 |---|---|---|
 | `codex` | `~/.codex/config.toml`, `~/.codex/opencodex-catalog.json` | Sets `model_provider = "opencodex"`, `[model_providers.opencodex]` with `base_url = <hub>/v1`, `wire_api = "responses"`, `requires_openai_auth = false`, `env_key = "OCX_API_TOKEN"`, and the model catalog. The key is not written; export `OCX_API_TOKEN` in the environment that launches Codex. |
-| `claude` | `~/.claude/settings.json`, `~/.claude/cache/gateway-models.json` | `env.ANTHROPIC_BASE_URL`, `env.ANTHROPIC_AUTH_TOKEN`, gateway model discovery, opus/sonnet/fable/haiku slots and the `/model` picker from the hub assignments; sets `disableClaudeAiConnectors`. Removes the legacy `claude-env.sh` hook from `~/.bashrc`. |
+| `claude` | `~/.claude/settings.json`, `~/.claude/cache/gateway-models.json` | `env.ANTHROPIC_BASE_URL`, `env.ANTHROPIC_AUTH_TOKEN`, gateway model discovery, opus/sonnet/fable/haiku slots and the `/model` picker from the hub assignments; sets `disableClaudeAiConnectors`. |
 | `claude-desktop` | `Claude-3p/configLibrary/<id>.json` and `_meta.json` (`%LOCALAPPDATA%` on Windows, `~/.config` elsewhere) | Creates/updates and selects a gateway profile named `opencodex`. Refuses to switch away from a foreign profile that is currently selected. |
 | `grok` | `~/.grok/config.toml` | Replaces a fenced `# >>> opencodex managed block` with the hub provider and one `ocx-<model>` entry per catalog model (Claude models excluded). |
 | `omp` | `~/.omp/agent/models.yml`, existing `~/.omp/agent/config.yml` | Adds provider `ocx` with base models from `/v1/models`, enriched by `/v1/catalog`. API defaults to `openai-responses`, optionally `anthropic-messages`. Extends an existing `enabledProviders` list; preserves model roles including judge. |
@@ -79,12 +116,21 @@ Safety rules:
 - `apply` shows manual changes against the journal and asks for confirmation in a TTY;
   without an interactive terminal, it refuses to overwrite them unless `apply -y`/`--yes`
   is passed. `-y`/`--yes` bypasses only this confirmation and does not bypass restore safeguards.
-- Before writing, `apply` prints a table per changed file: `Δ | Key | Was | Now` (`~` changed, `-` deleted, `+` added). Secret values are shown as `[redacted]`, but a changed secret appears as a `~` row. Without a TTY the output has no colors.
+- The `models.yml` preview compares model IDs under `providers.ocx`. It lists all additions and
+  removals and shows changed fields for matching IDs. A manual edit marker identifies values
+  that differ from the last recorded write and will be overwritten. Check any roles that
+  reference a removed model before confirming.
+- Other settings use a `Δ | Key | Was | Now` table. API keys are masked.
+  In a terminal Enter applies the changes and Esc cancels.
 - A run holds the lock directory `~/.ocx-export/mutation.lock`; a second run fails instead of racing.
 - An empty or invalid hub catalog aborts the run before anything is written.
 - The log `~/.ocx-export/ocx-export.log` redacts tokens and keys.
 
 ## OMP API and model roles
+
+`--omp-api` applies to standalone YAML configuration of the `ocx` provider.
+An installed OMP with its own providers and no `providers.ocx` block in `models.yml`
+only refreshes models. Preview the action with `node ocx.mjs apply --client omp --dry-run`.
 
 ```bash
 node ocx.mjs configure --omp-api anthropic-messages

@@ -35,7 +35,7 @@ function sandbox() {
   const ompHome = path.join(root, '.omp');
   fs.mkdirSync(path.join(ompHome, 'agent'), { recursive: true });
   const env = {
-    PATH: process.env.PATH, HOME: root, USERPROFILE: root,
+    PATH: path.join(root, 'empty-bin'), HOME: root, USERPROFILE: root,
     OCX_HUB: hub, OCX_API_TOKEN: 'test-token', OCX_NONINTERACTIVE: '1',
     OCX_STATE_HOME: path.join(root, '.ocx-export'), PI_CONFIG_DIR: '.omp',
     GROK_HOME: path.join(root, '.grok'), CODEX_HOME: path.join(root, '.codex'),
@@ -95,7 +95,7 @@ test('noninteractive apply previews but refuses manual drift without writes; res
   fs.writeFileSync(models, edited);
   const refused = await run(['apply', '--client', 'omp']);
   assert.notEqual(refused.status, 0);
-  assert.match(refused.stdout, /Apply preview/);
+  assert.match(refused.stdout, /Предпросмотр/);
   assert.match(refused.stderr, /no interactive confirmation available/);
   assert.equal(fs.readFileSync(config, 'utf8'), originalConfig);
   assert.equal(fs.readFileSync(models, 'utf8'), edited);
@@ -115,7 +115,7 @@ test('apply -y and --yes accept manual OMP drift after preview', async () => {
     fs.appendFileSync(config, 'modelRoles:\n  judge: codiv/openjev-latest\n');
     const accepted = await run(['apply', '--client', 'omp', yes]);
     assert.equal(accepted.status, 0, accepted.stderr);
-    assert.match(accepted.stdout, /Apply preview/);
+    assert.match(accepted.stdout, /Предпросмотр/);
     assert.match(fs.readFileSync(config, 'utf8'), /manualSetting: keep/);
     assert.match(fs.readFileSync(config, 'utf8'), /judge: codiv\/openjev-latest/);
     assert.doesNotMatch(fs.readFileSync(models, 'utf8'), /# manual change/);
@@ -153,4 +153,154 @@ test('unreadable explicit key never falls back to a saved key', async () => {
   });
   assert.notEqual(result.status, 0);
   assert.equal(fs.existsSync(config), false);
+});
+
+test('standalone dry-run shows changes and leaves files, journal and logs intact', async () => {
+  const { root, config, models, run } = sandbox();
+  const original = 'enabledProviders: [other]\n';
+  fs.writeFileSync(config, original);
+  const before = await run(['apply', '--client', 'omp', '--dry-run']);
+  assert.equal(before.status, 0, before.stderr);
+  assert.match(before.stdout, /Предпросмотр/);
+  assert.match(before.stdout, /enabledProviders/);
+  assert.match(before.stdout, /\[redacted\]/);
+  assert.doesNotMatch(before.stdout, /test-token/);
+  assert.equal(fs.existsSync(path.join(root, '.ocx-export')), false);
+  assert.equal(fs.existsSync(models), false);
+  assert.equal(fs.readFileSync(config, 'utf8'), original);
+  const real = await run(['apply', '--client', 'omp']);
+  assert.equal(real.status, 0, real.stderr);
+  const files = [config, models, ...['integrations.json', 'ocx-export.log'].map(name => path.join(root, '.ocx-export', name))];
+  const snapshot = () => files.map(file => fs.readFileSync(file, 'utf8'));
+  const saved = snapshot();
+  const undo = await run(['restore', '--client', 'omp', '--dry-run']);
+  assert.equal(undo.status, 0, undo.stderr);
+  assert.match(undo.stdout, /Восстановление/);
+  assert.match(undo.stdout, /Файл будет удалён/);
+  assert.doesNotMatch(undo.stdout, /test-token/);
+  assert.deepEqual(snapshot(), saved);
+});
+
+test('OMP preview matches model IDs, shows every removal, role risk and manual field changes', async () => {
+  const { config, models, run } = sandbox();
+  fs.writeFileSync(config, 'modelRoles:\n  judge: ocx/clab/old-19\n  default: ocx/gpt-6-luna\n');
+  const first = await run(['apply', '--client', 'omp']);
+  assert.equal(first.status, 0, first.stderr);
+  const header = fs.readFileSync(models, 'utf8').split('    models:')[0];
+  const old = header.replace('test-token', 'private-old-value') + '    models:\n'
+    + Array.from({ length: 20 }, (_, i) => '      - id: "clab/old-' + i + '"\n        name: "Old"\n').join('')
+    + '      - id: "gpt-6-luna"\n        name: "Luna"\n        contextWindow: 872000\n        maxTokens: 64000\n';
+  fs.writeFileSync(models, old);
+  const preview = await run(['apply', '--client', 'omp', '--dry-run']);
+  assert.equal(preview.status, 0, preview.stderr);
+  const text = preview.stdout;
+  assert.match(text, /Модели: 21 → 2/);
+  assert.match(text, /Удаление \(20\)[\s\S]+clab\/old-19/);
+  assert.match(text, /Добавление \(1\)[ ─]*\s+gpt-6\.1-sol/);
+  assert.match(text, /Параметры моделей \(1\)[ ─]*\s+gpt-6-luna/);
+  assert.match(text, /Лимит ответа: 64\s000 → не задано \*/);
+  assert.match(text, /Роль judge .*ocx\/clab\/old-19/);
+  assert.match(text, /Ключ API: будет заменён \[redacted\]/);
+  assert.doesNotMatch(text, /private-old-value|test-token|more entry|Was\s+Now|Роль default/);
+  assert.match(text, /\* Ручная правка будет перезаписана/);
+  const grid = output => output.split('\n').filter(line => /^    clab\/old-/.test(line));
+  const narrow = await run(['apply', '--client', 'omp', '--dry-run'], { COLUMNS: '40' });
+  const wide = await run(['apply', '--client', 'omp', '--dry-run'], { COLUMNS: '120' });
+  assert.ok(grid(wide.stdout).length < grid(narrow.stdout).length);
+  for (const [result, width] of [[narrow, 40], [wide, 120]]) {
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stdout, /\x1b/);
+    const lines = grid(result.stdout);
+    assert.ok(lines.every(line => line.length <= width));
+    assert.deepEqual(lines.join(' ').match(/clab\/old-\d+/g), Array.from({ length: 20 }, (_, i) => 'clab/old-' + i));
+  }
+  assert.equal(fs.readFileSync(models, 'utf8'), old);
+});
+
+test('OMP preview keeps other providers out of the comparison and handles reordered models', async () => {
+  const { models, run } = sandbox();
+  const first = await run(['apply', '--client', 'omp']);
+  assert.equal(first.status, 0, first.stderr);
+  const [head, one, two] = fs.readFileSync(models, 'utf8').split('      - id: ');
+  fs.writeFileSync(models, head + '      - id: ' + two + '      - id: ' + one
+    + '  other:\n    apiKey: private-other\n    models:\n      - id: other-only\n');
+  const preview = await run(['apply', '--client', 'omp', '--dry-run']);
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.match(preview.stdout, /Модели: 2 → 2 .*без изменений: 2/);
+  assert.doesNotMatch(preview.stdout, /Удаление|Добавление|Параметры моделей|private-other|other-only/);
+});
+
+test('catalog retries interrupted transfers and distinguishes HTML, empty and malformed responses', async t => {
+  const { run } = sandbox();
+  let requests;
+  let mode;
+  const proxy = http.createServer((req, res) => {
+    requests++;
+    if (mode === 'abort' && requests === 1) {
+      res.writeHead(200, { 'Content-Length': 2000 });
+      res.write('{"models":');
+      setTimeout(() => res.destroy(), 25);
+      return;
+    }
+    if (mode === 'html') return res.end('<html>private-diagnostic</html>');
+    if (mode === 'malformed') return res.end('private-diagnostic');
+    if (mode === 'empty') return res.end('');
+    if (mode === 'truncated' && requests === 1) return res.end('{"models":[');
+    if (mode === 'auth') return res.writeHead(401).end('private-diagnostic');
+    res.end(JSON.stringify(catalog));
+  });
+  await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => proxy.close());
+  for (const [kind, expected, count, ok] of [
+    ['abort', /загрузка ответа прервана/, 2, true],
+    ['truncated', /неполный JSON/, 2, true],
+    ['html', /HTML вместо JSON/, 1, false],
+    ['empty', /пустой ответ/, 2, false],
+    ['malformed', /некорректный JSON/, 1, false],
+    ['auth', /HTTP 401/, 1, false],
+  ]) {
+    mode = kind;
+    requests = 0;
+    const r = await run(['models'], { OCX_HUB: 'http://127.0.0.1:' + proxy.address().port });
+    assert.equal(r.status === 0, ok, r.stderr);
+    assert.equal(requests, count, kind);
+    assert.match(r.stderr, expected);
+    assert.doesNotMatch(r.stdout + r.stderr, /private-diagnostic|test-token/);
+    if (ok) assert.match(r.stdout, /catalog: 2 visible/);
+  }
+});
+
+test('catalog timeout tracks inactivity and retries a stalled body only once', async t => {
+  const { root, run } = sandbox();
+  // Scale the 45-second clock only inside this fixture's CLI process.
+  const preload = path.join(root, 'short-clock.cjs');
+  fs.writeFileSync(preload, `
+    const original = global.setTimeout;
+    global.setTimeout = (fn, ms, ...args) => original(fn, ms === 45000 ? 600 : ms, ...args);
+  `);
+  let requests = 0;
+  let stall = false;
+  const proxy = http.createServer((req, res) => {
+    requests++;
+    res.write('{"models":[');
+    if (stall) return;
+    let ticks = 0;
+    const interval = setInterval(() => {
+      if (++ticks < 9) res.write(' ');
+      else res.end('{"slug":"slow-model"}]}');
+    }, 100);
+    res.on('close', () => clearInterval(interval));
+  });
+  await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => proxy.close());
+  const env = { OCX_HUB: 'http://127.0.0.1:' + proxy.address().port, NODE_OPTIONS: '--require="' + preload + '"' };
+  const slow = await run(['models'], env);
+  assert.equal(slow.status, 0, slow.stderr);
+  assert.match(slow.stdout, /slow-model/);
+  assert.equal(requests, 1);
+  stall = true;
+  const stopped = await run(['models'], env);
+  assert.notEqual(stopped.status, 0);
+  assert.match(stopped.stderr, /нет данных 45 с, получено 11 байт/);
+  assert.equal(requests, 3);
 });
