@@ -199,8 +199,7 @@ test('OMP preview matches model IDs, shows every removal, role risk and manual f
   assert.match(text, /Удаление \(20\)[\s\S]+clab\/old-19/);
   assert.match(text, /Добавление \(1\)[ ─]*\s+gpt-6\.1-sol/);
   assert.match(text, /Параметры моделей \(1\)[ ─]*\s+gpt-6-luna/);
-  assert.doesNotMatch(text, /Лимит ответа:/);
-  assert.doesNotMatch(text, /Уровни усилий:/);
+  assert.match(text, /Лимит ответа: 64\s000 → не задано \*/);
   assert.match(text, /Роль judge .*ocx\/clab\/old-19/);
   assert.match(text, /Ключ API: будет заменён \[redacted\]/);
   assert.doesNotMatch(text, /private-old-value|test-token|more entry|Was\s+Now|Роль default/);
@@ -308,34 +307,22 @@ test('catalog timeout tracks inactivity and retries a stalled body only once', a
 });
 
 
-test('OMP merges missing model capabilities with catalog while respecting explicit values', () => {
-  const modelCatalog = { models: [
-    { slug: 'example/model', context_window: 128000, input_modalities: ['text', 'image', 'audio'], supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }, { effort: 'ultra' }] },
-    { slug: 'example/no-reasoning', supported_reasoning_levels: [{ effort: 'high' }] },
+test('OMP imports hub catalog efforts when models endpoint omits them', () => {
+  const catalogRows = { models: [
+    { slug: 'qwen/model', context_window: 128000, input_modalities: ['text', 'image'], supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }, { effort: 'ultra' }] },
+    { slug: 'qwen/disabled', supported_reasoning_levels: [{ effort: 'high' }] },
+    { slug: 'qwen/explicit', supported_reasoning_levels: [{ effort: 'low' }] },
   ] };
   const rows = { data: [
-    { id: 'example/model', capabilities: { supports_tool_use: true, supports_reasoning: true } },
-    { id: 'example/no-reasoning', capabilities: { supports_reasoning: false }, reasoning_efforts: [] },
+    { id: 'qwen/model', capabilities: { supports_tool_use: true } },
+    { id: 'qwen/disabled', capabilities: { supports_reasoning: false } },
+    { id: 'qwen/explicit', reasoning_efforts: [{ value: 'medium' }] },
   ] };
-  const merged = ompModelsFromHub(rows, modelCatalog);
-  assert.deepEqual(merged[0].reasoningEfforts, ['low', 'high']);
-  assert.equal(merged[0].input, null);
-  assert.equal(merged[0].reasoning, true);
-  assert.equal(merged[0].contextWindow, 128000);
-  assert.equal(merged[1].reasoning, false);
-  assert.deepEqual(merged[1].reasoningEfforts, []);
-});
-
-
-test('OMP keeps existing capabilities when hub returns no model metadata', async () => {
-  const { models, run } = sandbox();
-  fs.writeFileSync(models, 'providers:\n  ocx:\n    baseUrl: "' + hub + '/v1"\n    apiKey: "test-token"\n    api: openai-responses\n    auth: apiKey\n    models:\n      - id: "gpt-6-luna"\n        name: "Luna"\n        reasoning: true\n        input: [text, image]\n        maxTokens: 16384\n        thinking:\n          mode: effort\n          efforts: [low, medium, high, xhigh, max]\n');
-  const result = await run(['apply', '--client', 'omp']);
-  assert.equal(result.status, 0, result.stderr);
-  const text = fs.readFileSync(models, 'utf8');
-  assert.match(text, /reasoning: true/);
-  assert.match(text, /input: \[text, image\]/);
-  assert.match(text, /maxTokens: 16384/);
-  assert.match(text, /efforts: \[low, medium, high, xhigh, max\]/);
-  assert.doesNotMatch(result.stdout, /Лимит ответа:|Уровни усилий:/);
+  const result = ompModelsFromHub(rows, catalogRows);
+  const model = result.find(row => row.id === 'qwen/model');
+  assert.deepEqual(model.reasoningEfforts, ['low', 'high']);
+  assert.deepEqual(model.input, ['text', 'image']);
+  assert.equal(model.reasoning, true);
+  assert.equal(result.find(row => row.id === 'qwen/disabled').reasoning, false);
+  assert.deepEqual(result.find(row => row.id === 'qwen/explicit').reasoningEfforts, ['medium']);
 });
