@@ -95,7 +95,7 @@ test('noninteractive apply previews but refuses manual drift without writes; res
   fs.writeFileSync(models, edited);
   const refused = await run(['apply', '--client', 'omp']);
   assert.notEqual(refused.status, 0);
-  assert.match(refused.stdout, /Apply preview/);
+  assert.match(refused.stdout, /Предпросмотр/);
   assert.match(refused.stderr, /no interactive confirmation available/);
   assert.equal(fs.readFileSync(config, 'utf8'), originalConfig);
   assert.equal(fs.readFileSync(models, 'utf8'), edited);
@@ -115,7 +115,7 @@ test('apply -y and --yes accept manual OMP drift after preview', async () => {
     fs.appendFileSync(config, 'modelRoles:\n  judge: codiv/openjev-latest\n');
     const accepted = await run(['apply', '--client', 'omp', yes]);
     assert.equal(accepted.status, 0, accepted.stderr);
-    assert.match(accepted.stdout, /Apply preview/);
+    assert.match(accepted.stdout, /Предпросмотр/);
     assert.match(fs.readFileSync(config, 'utf8'), /manualSetting: keep/);
     assert.match(fs.readFileSync(config, 'utf8'), /judge: codiv\/openjev-latest/);
     assert.doesNotMatch(fs.readFileSync(models, 'utf8'), /# manual change/);
@@ -161,7 +161,7 @@ test('standalone dry-run shows changes and leaves files, journal and logs intact
   fs.writeFileSync(config, original);
   const before = await run(['apply', '--client', 'omp', '--dry-run']);
   assert.equal(before.status, 0, before.stderr);
-  assert.match(before.stdout, /Apply preview/);
+  assert.match(before.stdout, /Предпросмотр/);
   assert.match(before.stdout, /enabledProviders/);
   assert.match(before.stdout, /\[redacted\]/);
   assert.doesNotMatch(before.stdout, /test-token/);
@@ -175,8 +175,45 @@ test('standalone dry-run shows changes and leaves files, journal and logs intact
   const saved = snapshot();
   const undo = await run(['restore', '--client', 'omp', '--dry-run']);
   assert.equal(undo.status, 0, undo.stderr);
-  assert.match(undo.stdout, /Restore preview/);
-  assert.match(undo.stdout, /DELETE/);
+  assert.match(undo.stdout, /Восстановление/);
+  assert.match(undo.stdout, /Файл будет удалён/);
   assert.doesNotMatch(undo.stdout, /test-token/);
   assert.deepEqual(snapshot(), saved);
+});
+
+test('OMP preview matches model IDs, shows every removal, role risk and manual field changes', async () => {
+  const { config, models, run } = sandbox();
+  fs.writeFileSync(config, 'modelRoles:\n  judge: ocx/clab/old-19\n  default: ocx/gpt-6-luna\n');
+  const first = await run(['apply', '--client', 'omp']);
+  assert.equal(first.status, 0, first.stderr);
+  const header = fs.readFileSync(models, 'utf8').split('    models:')[0];
+  const old = header.replace('test-token', 'private-old-value') + '    models:\n'
+    + Array.from({ length: 20 }, (_, i) => '      - id: "clab/old-' + i + '"\n        name: "Old"\n').join('')
+    + '      - id: "gpt-6-luna"\n        name: "Luna"\n        contextWindow: 872000\n        maxTokens: 64000\n';
+  fs.writeFileSync(models, old);
+  const preview = await run(['apply', '--client', 'omp', '--dry-run']);
+  assert.equal(preview.status, 0, preview.stderr);
+  const text = preview.stdout;
+  assert.match(text, /Модели: 21 → 2/);
+  assert.match(text, /Исчезнут из ocx \(20\)[\s\S]+clab\/old-19/);
+  assert.match(text, /Добавятся в ocx \(1\)\s+gpt-6\.1-sol/);
+  assert.match(text, /Изменятся параметры \(1\)\s+gpt-6-luna/);
+  assert.match(text, /Лимит ответа: 64\s000 → не задано · ручная правка/);
+  assert.match(text, /Роль judge .*ocx\/clab\/old-19/);
+  assert.match(text, /Ключ API: будет заменён \[redacted\]/);
+  assert.doesNotMatch(text, /private-old-value|test-token|more entry|Was\s+Now|Роль default/);
+  assert.equal(fs.readFileSync(models, 'utf8'), old);
+});
+
+test('OMP preview keeps other providers out of the comparison and handles reordered models', async () => {
+  const { models, run } = sandbox();
+  const first = await run(['apply', '--client', 'omp']);
+  assert.equal(first.status, 0, first.stderr);
+  const [head, one, two] = fs.readFileSync(models, 'utf8').split('      - id: ');
+  fs.writeFileSync(models, head + '      - id: ' + two + '      - id: ' + one
+    + '  other:\n    apiKey: private-other\n    models:\n      - id: other-only\n');
+  const preview = await run(['apply', '--client', 'omp', '--dry-run']);
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.match(preview.stdout, /Модели: 2 → 2 .*без изменений: 2/);
+  assert.doesNotMatch(preview.stdout, /Исчезнут|Добавятся|Изменятся параметры|private-other|other-only/);
 });

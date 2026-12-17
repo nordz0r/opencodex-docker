@@ -90,8 +90,8 @@ test('independent OMP refresh uses installed providers only, with or without a c
     assert.equal(r.status, 0, r.output);
     assert.deepEqual(r.calls.slice(1), [['models', 'ls', '--json'], ['models', 'refresh', '--json']]);
     assert.match(r.output, /custom/);
-    assert.match(r.output, /добавлены.*after/);
-    assert.match(r.output, /удалены.*before/);
+    assert.match(r.output, /добавлены[^\n]*\s+after/);
+    assert.match(r.output, /удалены[^\n]*\s+before/);
   }
   const failed = run(args, 'omp-error');
   assert.notEqual(failed.status, 0);
@@ -128,9 +128,9 @@ test('apply delegates once with the hub identity and reports actual model change
   const { status, output, calls } = fixture(t)(['apply', '--client', 'codex', '--client', 'claude-code']);
   assert.equal(status, 0, output);
   assert.deepEqual(calls.slice(1), [['capabilities', '--json'], ['sync', '--expect-hub-key', 'private-id']]);
-  assert.match(output, /добавлены.*new/);
-  assert.match(output, /удалены.*old/);
-  assert.match(output, /изменены.*same/);
+  assert.match(output, /добавлены[^\n]*\s+new/);
+  assert.match(output, /удалены[^\n]*\s+old/);
+  assert.match(output, /изменены[^\n]*\s+same/);
   assert.match(output, /~ ANTHROPIC_AUTH_TOKEN/);
   assert.match(output, /~ model\b/);
 });

@@ -541,7 +541,160 @@ function previewText(snapshot, ids) {
   }).join('\n');
 }
 
+// Read only the providers.ocx subset emitted by buildOmpOcxProviderBlock.
+// Never pair YAML list entries by position or print arbitrary YAML values.
+function ompProviderView(snapshot) {
+  const lines = splitYamlLines(snapshotText(snapshot));
+  const { childStart, childEnd } = findYamlChildRange(lines, 'providers', OMP_PROVIDER);
+  const view = { settings: new Map(), models: new Map(), extra: [], present: childStart >= 0 };
+  if (!view.present) return view;
+  let model;
+  let inModels = false;
+  for (const line of lines.slice(childStart, childEnd)) {
+    if (!line.trim() || line === '  ocx:' || line === '        thinking:') continue;
+    if (line === '    models:') { inModels = true; continue; }
+    const id = /^      - id:\s*(.+)$/.exec(line);
+    if (inModels && id) {
+      const name = yamlUnquote(id[1].trim());
+      if (!name || view.models.has(name)) return null;
+      model = new Map();
+      view.models.set(name, model);
+      continue;
+    }
+    const field = /^( +)([\w-]+):\s*(.+)$/.exec(line);
+    if (field?.[1].length === 4 && ['baseUrl', 'apiKey', 'api', 'auth'].includes(field[2])) {
+      view.settings.set(field[2], yamlUnquote(field[3].trim()));
+      inModels = false;
+    } else if (inModels && model && field && [8, 10].includes(field[1].length)
+      && ['name', 'input', 'reasoning', 'contextWindow', 'maxTokens', 'mode', 'efforts'].includes(field[2])) {
+      model.set(field[2], yamlUnquote(field[3].trim()));
+    } else if (/^\s*-\s+/.test(line)) return null;
+    else view.extra.push(line);
+  }
+  return view;
+}
+
+const ompLabels = {
+  name: 'Название', input: 'Вход', reasoning: 'Рассуждение', contextWindow: 'Контекст',
+  maxTokens: 'Лимит ответа', mode: 'Режим рассуждения', efforts: 'Уровни усилий',
+  api: 'API', auth: 'Авторизация', baseUrl: 'Адрес', apiKey: 'Ключ API',
+};
+const terminalText = value => String(value).replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '');
+
+function ompFieldValue(key, value) {
+  if (value === undefined) return 'не задано';
+  if (key === 'apiKey') return '[redacted]';
+  if (key === 'baseUrl') {
+    try {
+      const url = new URL(value);
+      return url.origin;
+    } catch { return '[redacted]'; }
+  }
+  if (key === 'reasoning' && ['true', 'false'].includes(value)) return value === 'true' ? 'да' : 'нет';
+  if (['contextWindow', 'maxTokens'].includes(key) && /^\d+$/.test(value)) {
+    return Number(value).toLocaleString('ru-RU');
+  }
+  return terminalText(value);
+}
+
+function ompFieldChanges(before, after, baseline) {
+  const rows = [];
+  for (const key of new Set([...before.keys(), ...after.keys()])) {
+    const from = before.get(key);
+    const to = after.get(key);
+    if (from === to) continue;
+    const manual = baseline && baseline.get(key) !== from ? ui.yellow(' · ручная правка') : '';
+    const change = key === 'apiKey' && from && to
+      ? 'будет заменён [redacted]'
+      : `${ompFieldValue(key, from)} → ${ompFieldValue(key, to)}`;
+    rows.push(`${ompLabels[key]}: ${change}${manual}`);
+  }
+  return rows;
+}
+
+function printOmpPreview({ file, snapshot, after, manual, baseline }) {
+  const before = ompProviderView(snapshot);
+  const next = ompProviderView(after);
+  const saved = manual ? ompProviderView(baseline) : null;
+  write(`\n  ${ui.bold('Oh My Pi · providers.ocx')}  ${ui.dim(shortPath(file))}`);
+  if (!after) write(ui.red('  Файл будет удалён.'));
+  else if (!snapshot) write(ui.green('  Будет создан файл с провайдером ocx.'));
+  if (!before || !next) {
+    write(ui.yellow('  Не удалось однозначно сопоставить ID моделей. Проверьте блок providers.ocx перед записью.'));
+    return;
+  }
+  const removed = [...before.models.keys()].filter(id => !next.models.has(id));
+  const added = [...next.models.keys()].filter(id => !before.models.has(id));
+  const edited = [];
+  for (const [id, model] of next.models) {
+    if (!before.models.has(id)) continue;
+    const rows = ompFieldChanges(before.models.get(id), model, saved && (saved.models.get(id) || new Map()));
+    if (rows.length) edited.push({ id, rows });
+  }
+  const unchanged = before.models.size - removed.length - edited.length;
+  write(`  Модели: ${before.models.size} → ${next.models.size}   ·   без изменений: ${unchanged}`);
+  if (before.present !== next.present && after && snapshot) {
+    write(next.present ? '  Добавится провайдер ocx.' : '  Провайдер ocx будет удалён.');
+  }
+  const settings = ompFieldChanges(before.settings, next.settings, saved?.settings);
+  for (const row of settings) write(`  ${row}`);
+  if (snapshot && after && snapshot.mode !== after.mode) write(`  Права: ${snapshot.mode.toString(8)} → ${after.mode.toString(8)}`);
+  if (removed.length) {
+    write(ui.red(`\n  − Исчезнут из ocx (${removed.length})`));
+    for (const id of removed) {
+      const prev = saved?.models.get(id);
+      const changed = saved && (!prev || ompFieldChanges(prev, before.models.get(id)).length);
+      write(`    ${terminalText(id)}${changed ? ui.yellow(' · ручная правка') : ''}`);
+    }
+  }
+  if (added.length) {
+    write(ui.green(`\n  + Добавятся в ocx (${added.length})`));
+    for (const id of added) write(`    ${terminalText(id)}${saved?.models.has(id) ? ui.yellow(' · вернётся после удаления') : ''}`);
+  }
+  if (edited.length) {
+    write(ui.yellow(`\n  ~ Изменятся параметры (${edited.length})`));
+    for (const { id, rows } of edited) {
+      write(`    ${ui.bold(terminalText(id))}`);
+      for (const row of rows) write(`      ${row}`);
+    }
+  }
+  if (before.extra.join('\n') !== next.extra.join('\n')) {
+    write(ui.yellow('  ! Изменятся дополнительные поля или комментарии внутри providers.ocx.'));
+  }
+  if (manual) {
+    write(ui.yellow('  ! После предыдущего запуска файл изменился. Метка «ручная правка» показывает, что будет перезаписано.'));
+  }
+  if (before.models.size === next.models.size && !added.length && !removed.length
+    && [...before.models.keys()].join('\n') !== [...next.models.keys()].join('\n')) {
+    write('  Изменится порядок моделей.');
+  }
+  if (after && removed.length) {
+    const config = readTrimmedFile(path.join(path.dirname(file), 'config.yml'));
+    const roles = /^modelRoles: *\n((?:[ \t]+.*(?:\n|$))*)/m.exec(config)?.[1] || '';
+    for (const match of roles.matchAll(/^  ([\w-]+):\s*["']?ocx\/([^"'\s]+)["']?\s*$/gm)) {
+      if (removed.includes(match[2])) write(ui.red(`  ! Роль ${match[1]} останется без модели ocx/${terminalText(match[2])}`));
+    }
+  }
+  if (after && !removed.length && !added.length && !edited.length && !settings.length) {
+    write(ui.dim('  Состав моделей и известные параметры ocx сохранятся.'));
+  }
+}
+
 function printChangePreview(changes, title = 'Apply preview') {
+  const modelFiles = changes.filter(c => c.client === 'omp' && path.basename(c.file) === 'models.yml');
+  if (modelFiles.length) {
+    if (title !== 'Apply preview') write(ui.bold('Восстановление'));
+    else if (!previewOnly) write(ui.bold('Предпросмотр'));
+    for (const change of modelFiles) {
+      if (sameSnapshot(change.snapshot, change.after)) write(`  ${shortPath(change.file)} · без изменений`);
+      else printOmpPreview(change);
+    }
+    changes = changes.filter(change => !modelFiles.includes(change));
+    if (title === 'Apply preview' && !changes.some(change => change.client === 'omp')) {
+      write(ui.dim('  config.yml и назначения ролей OMP не изменятся.'));
+    }
+    if (!changes.length) { write(''); return; }
+  }
   const width = termWidth();
   const fileWidth = width - 38;
   const fit = (value, size, keepEnd = true) => {
@@ -602,12 +755,11 @@ function printChangePreview(changes, title = 'Apply preview') {
 }
 
 async function confirmOverwrite(conflicts, current, yes = false) {
-  write(ui.yellow(`  ! ${conflicts.length} file(s) contain manual edits; review the proposed result above.`));
   const answer = yes || await promptContinue('Применить изменения поверх ручных правок');
   if (answer === null) {
     die(`Manual changes present and no interactive confirmation available; refusing to overwrite: ${conflicts.map((c) => c.file).join(', ')}`);
   }
-  if (!answer) die('Aborted at the overwrite prompt; no changes made');
+  if (!answer) die('Отменено. Файлы не изменены.');
   for (const conflict of conflicts) current.set(conflict.file, conflict.snapshot);
 }
 
@@ -635,7 +787,7 @@ async function commitWrites(journal, opts) {
     // Manual edits are shown and confirmed before anything is written; a declined
     // prompt leaves the journal untouched, so the next run re-offers the same diff.
     const manual = Boolean(entry && journalDrift(snapshot, entry));
-    preview.push({ file, client: change.client, snapshot, after: change.after, manual });
+    preview.push({ file, client: change.client, snapshot, after: change.after, manual, baseline: entry?.after });
     if (manual) conflicts.push({ file, snapshot });
     else current.set(file, snapshot);
   }
@@ -1757,8 +1909,8 @@ function printModelChanges(before, after) {
     ['~ изменены', [...after.keys()].filter(id => before.has(id) && before.get(id) !== after.get(id)), ui.yellow],
   ]) {
     if (!ids.length) continue;
-    const names = ids.slice(0, 8).map(id => id.replace(/[\x00-\x1f\x7f-\x9f]/g, '').slice(0, 100));
-    write(color(`    ${label} (${ids.length}): ${names.join(', ')}${ids.length > 8 ? ' …' : ''}`));
+    write(color(`    ${label} (${ids.length})`));
+    for (const id of ids) write(`      ${terminalText(id)}`);
   }
 }
 
@@ -2146,8 +2298,7 @@ async function cmdToggle(opts, enabled, native) {
     }
     const context = requestContext(opts);
     const { hub, token, ompApi } = context;
-    info(`OCX configuration  |  checking Hub ${hub}`);
-    info(`  Key source   ${context.source} (value hidden)`);
+    info(`Хаб · ${hub}`);
     if (unique.includes('omp')) validateOmpApi(ompApi);
     const common = unique.some((client) => ['codex', 'grok', 'omp'].includes(client)) ? await readHubCatalog(context) : null;
     if (unique.includes('codex') && (!Array.isArray(common.data?.models) || !common.data.models.length)) {
