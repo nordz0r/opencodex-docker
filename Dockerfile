@@ -105,9 +105,11 @@ RUN apt-get update \
 #   3. grok: @xai-official/grok — official npm distribution. Its postinstall extracts
 #      the per-platform binary into $GROK_HOME/bin; we pin GROK_HOME to the runtime
 #      user's home (/home/bun/.grok) so the binary survives on the state volume and
-#      is reachable by the non-root `bun` user. Dist-tag `latest` still points at the
-#      retired 0.1.4 line, so the version is resolved at build time to the newest
-#      published 1.x release (the active stable channel) — no hardcoded version.
+#      is reachable by the non-root `bun` user. Install the `latest` dist-tag (stable
+#      1.x as of 2026-12-04). Do not resolve `>=1.0.0 <2.0.0` and take the last
+#      version: that also matches `alpha` releases published as plain 1.0.x
+#      (1.0.106 on 2026-12-06 broke `grok --version`). Fail the build if `latest`
+#      ever leaves the 1.x line.
 #   4. omp (oh-my-pi): @oh-my-pi/pi-coding-agent — installed from scripts/omp/package.json
 #      into /opt/omp (not -g). Its chromium-bidi still declares zod ^3 (CVE-2023-54404,
 #      fixed in zod 4.6.6); the root override forces one top-level zod 4.6.6. Drop the
@@ -120,7 +122,9 @@ RUN cd /opt/omp \
 
 # Global CLIs (codex, claude, grok) keep their npm -g install.
 RUN npm install -g @openai/codex@latest @anthropic-ai/claude-code@latest \
-    && GROK_VERSION="$(npm view '@xai-official/grok@>=1.0.0 <2.0.0' version --json | grep -oE '\"[0-9]+\.[0-9]+\.[0-9]+\"' | tail -1 | tr -d '\"')" \
+    && GROK_VERSION="$(npm view @xai-official/grok dist-tags.latest)" \
+    && case "$GROK_VERSION" in 1.*) ;; *) echo "unexpected @xai-official/grok latest: ${GROK_VERSION} (want 1.x)" >&2; exit 1 ;; esac \
+    && echo "Installing @xai-official/grok@${GROK_VERSION} (dist-tag latest)" \
     && GROK_HOME=/home/bun/.grok npm install -g "@xai-official/grok@${GROK_VERSION}" \
     && rm -rf /root/.npm /home/bun/.npm \
     && chmod -R a+rX /home/bun/.grok \
