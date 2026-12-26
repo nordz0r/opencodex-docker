@@ -8,7 +8,7 @@
 Use these declarations to choose a task, then check its flags and authority before execution.
 Non-mutating probes may still contact providers, consume quota or refresh caches.
 
-Declared capabilities: 99.
+Declared capabilities: 101.
 
 ### `ocx update`
 
@@ -24,11 +24,15 @@ Drives no management route.
 | `--yes` | boolean | Apply an orchestrated update with --json. |
 | `--json` | boolean | Emit a versioned plan or result. |
 | `--tag` | string | Select latest or preview for the legacy update or plan. |
-| `--version` | string | Select an exact version for a plan or apply. |
+| `--version` | string | Select an exact package version for a plan or apply. With --desktop, pin the published release or the installed version. An installed pin can report up-to-date even when a newer release exists. |
+| `--allow-downgrade` | boolean | With a package --plan or --yes and --version, permit an older version (minimum 2.97.0). |
 | `--expect-plan` | string | Require the apply plan to match this planToken. |
 | `--not-after` | string | Refuse mutation after this Unix millisecond deadline. |
+| `--desktop` | boolean | Update a Desktop installation headlessly (Windows MSI, macOS app, Linux deb; signature- and SHA-256-verified). |
+| `--check` | boolean | Check Desktop without installing. Omit --version to discover updates. A newer target reports available. For a target at or below the installed version, the updater reports old-runtime-serving if it identifies an older runtime serving this installation. |
 
 - Orchestrated exit codes: 0 verified or up-to-date; 10 refused; 11 previous version verified; 12 uncertain; 64 usage.
+- --desktop exit codes: 0 done or up to date; 1 nothing installed; 2 old runtime still serving or reboot pending; 3 installer uncertain; 64 usage.
 
 ### `ocx companion`
 
@@ -199,6 +203,26 @@ State-changing: yes. JSON mode: `payload`.
 - `policy set` never enables implicitly: omitting `--enabled` keeps the stored value.
 - `policy run` forces a run regardless of schedule, so it needs `--yes`.
 - Mixed family: show/default reads; set persists submitted fields; run requires --yes and starts immediate cleanup. At least one setting is required by set.
+
+### `ocx storage ledger`
+
+Usage: `ocx storage ledger [status] [--json] | ocx storage ledger print | ocx storage ledger restore [--yes] [--ignore-running] [--json]`
+
+Show, print or restore the compressed request history.
+
+State-changing: yes. JSON mode: `payload`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--yes` | boolean | Required for restore, which rewrites usage.jsonl. |
+| `--ignore-running` | boolean | Restore although another OpenCodex command may be writing to the history. |
+| `--json` | boolean | Emit the status or restore result as JSON. |
+
+- Works on the files in the OpenCodex home; no management HTTP. Status and print also work while the proxy runs.
+- Restore puts all rows back into one plain usage.jsonl. It refuses while the proxy or an `ocx batch` runs, and without --yes it only says what it would do. Run it before going back to a version that cannot read compressed history.
+- Print writes the whole history to standard output, one JSON row per line, whether or not it is compressed.
 
 ### `ocx inspect config`
 
@@ -1394,7 +1418,7 @@ State-changing: no. JSON mode: `envelope`.
 
 ### `ocx system settings`
 
-Usage: `ocx system settings [--auto-start <on|off>] [--stream-mode <auto|legacy-tee|eager-relay>] [--desktop-authless <on|off>] [--client-compaction <on|off>] [--show-codex-credits <on|off>] [--account-picker <on|off>] [--main-account-hard-lock <on|off>] [--ultra-fast-tier <on|off>] [--fast-rows <on|off>] [--json]`
+Usage: `ocx system settings [--auto-start <on|off>] [--stream-mode <auto|legacy-tee|eager-relay>] [--desktop-authless <on|off>] [--client-compaction <on|off>] [--show-codex-credits <on|off>] [--account-picker <on|off>] [--main-account-hard-lock <on|off>] [--main-account-hard-lock-short <80-100>] [--main-account-hard-lock-long <80-100>] [--main-account-hard-lock-unlock <short|long|both>] [--main-account-hard-lock-resume <short|long|both>] [--ultra-fast-tier <on|off>] [--ultra-fast-accounts <all|none|id[,id...]>] [--fast-rows <on|off>] [--reserve <on|off>] [--json]`
 
 Read or update supported runtime settings.
 
@@ -1415,11 +1439,17 @@ State-changing: yes. JSON mode: `envelope`.
 | `--show-codex-credits` | string | on/off display preference only; never paid-credit permission. |
 | `--account-picker` | string | on/off Codex account picker visibility. |
 | `--main-account-hard-lock` | string | on/off routing ownership policy; does not rotate native login. |
+| `--main-account-hard-lock-short` | string | Short-window threshold, integer 80–100. |
+| `--main-account-hard-lock-long` | string | Long-window threshold, integer 80–100. |
+| `--main-account-hard-lock-unlock` | string | Temporarily unlock short, long, or both windows; send alone. |
+| `--main-account-hard-lock-resume` | string | Resume protection for short, long, or both windows; send alone. |
 | `--ultra-fast-tier` | string | on/off routing tier; confirmed by same-target read-back. |
+| `--ultra-fast-accounts` | string | all, none, or comma-separated account IDs; confirmed by read-back. |
 | `--fast-rows` | string | on/off Fast model rows, separate from provider Fast. |
+| `--reserve` | string | on/off Luna Reserve compatibility; independent of desktop authless, grants no entitlement. |
 
 - Mixed read/write: no setting flags reads; setting flags write only submitted fields. Stored, effective and config-apply states can differ.
-- New-option writes use narrow fields and actual observed values. ultraFastTier is read back because the PUT response omits it; missing/mismatching evidence stays saved-but-unverified and nonzero.
+- New-option writes use narrow fields and actual observed values. Ultra Fast tier and account selection are read back; missing/mismatching evidence stays saved-but-unverified and nonzero.
 - catalogRefreshPending is not a full catalog disposition. Native apply can remain deferred/refused separately. Old no-new-option settings output remains compatible.
 
 ### `ocx system startup health`
@@ -1742,92 +1772,6 @@ State-changing: yes. JSON mode: `payload`.
 
 - Settings only; no usage timeline request.
 
-### `ocx tray install`
-
-Usage: `ocx tray install [--no-start] [--json]`
-
-Windows tray install.
-
-State-changing: yes. JSON mode: `envelope`.
-
-Drives no management route.
-
-| Flag | Value | Meaning |
-|---|---|---|
-| `--no-start` | boolean | Install without starting the tray. |
-| `--json` | boolean | Emit the result as JSON. |
-
-- Local Windows-only tray lifecycle; no management API. Status on other platforms reports unsupported.
-- Lifecycle writes require Windows.
-
-### `ocx tray start`
-
-Usage: `ocx tray start [--json]`
-
-Windows tray start.
-
-State-changing: yes. JSON mode: `envelope`.
-
-Drives no management route.
-
-| Flag | Value | Meaning |
-|---|---|---|
-| `--json` | boolean | Emit the result as JSON. |
-
-- Local Windows-only tray lifecycle; no management API. Status on other platforms reports unsupported.
-- Lifecycle writes require Windows.
-
-### `ocx tray stop`
-
-Usage: `ocx tray stop [--json]`
-
-Windows tray stop.
-
-State-changing: yes. JSON mode: `envelope`.
-
-Drives no management route.
-
-| Flag | Value | Meaning |
-|---|---|---|
-| `--json` | boolean | Emit the result as JSON. |
-
-- Local Windows-only tray lifecycle; no management API. Status on other platforms reports unsupported.
-- Lifecycle writes require Windows.
-
-### `ocx tray status`
-
-Usage: `ocx tray status [--json]`
-
-Windows tray status.
-
-State-changing: no. JSON mode: `envelope`.
-
-Drives no management route.
-
-| Flag | Value | Meaning |
-|---|---|---|
-| `--json` | boolean | Emit the result as JSON. |
-
-- Local Windows-only tray lifecycle; no management API. Status on other platforms reports unsupported.
-- Lifecycle writes require Windows.
-
-### `ocx tray uninstall`
-
-Usage: `ocx tray uninstall [--json]`
-
-Windows tray uninstall.
-
-State-changing: yes. JSON mode: `envelope`.
-
-Drives no management route.
-
-| Flag | Value | Meaning |
-|---|---|---|
-| `--json` | boolean | Emit the result as JSON. |
-
-- Local Windows-only tray lifecycle; no management API. Status on other platforms reports unsupported.
-- remove aliases uninstall.
-
 ### `ocx system health`
 
 Usage: `ocx system health [--json]`
@@ -1871,3 +1815,115 @@ State-changing: no. JSON mode: `payload`.
 
 - start/end are epoch seconds. The end must match the request-time bucket or its immediate successor after an observed rollover; stale windows are refused. Empty series still includes metadata; missingMeasurements and truncated remain visible instead of implying measured complete zero traffic.
 - Uses existing query validation and checks applied model/provider-exclusion scope. It does not change companion settings or request inference.
+
+### `ocx telemetry status`
+
+Usage: `ocx telemetry status [--json]`
+
+Inspect anonymous telemetry consent status and the daily payload preview.
+
+State-changing: no. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/telemetry` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the telemetry status and preview as JSON. |
+
+- Reads live status from the running proxy and falls back to local configuration and ledger preview when the proxy is stopped.
+- Previews the oldest eligible unsent day, or the latest completed day with previewEligible = false when no day is eligible. Never creates or transmits a telemetry install identifier.
+
+### `ocx telemetry enable`
+
+Usage: `ocx telemetry enable [--json]`
+
+Opt in to anonymous daily usage telemetry.
+
+State-changing: yes. JSON mode: `envelope`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the updated telemetry status as JSON. |
+
+- Requires an interactive human terminal, prints the telemetry disclosure block, and asks for confirmation before recording telemetry.decision = accepted.
+- Refuses with agent_consent_required when agent-driven and with tty_required when non-interactive or running under OCX_SERVICE.
+
+### `ocx telemetry disable`
+
+Usage: `ocx telemetry disable [--json]`
+
+Opt out of anonymous daily usage telemetry and delete the local telemetry identifier.
+
+State-changing: yes. JSON mode: `envelope`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the updated telemetry status as JSON. |
+
+- Writes telemetry.decision = declined in local config.json and removes telemetry-id.json.
+- Always permitted, including in agent-driven sessions.
+
+### `ocx telemetry profile status`
+
+Usage: `ocx telemetry profile status [--json]`
+
+Inspect the opt-in public leaderboard profile, its next submission preview and its ranks.
+
+State-changing: no. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/telemetry/profile` |
+| GET | `/api/telemetry/profile/rank` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the profile status, preview and ranks as JSON. |
+
+- Reads live status from the running proxy and falls back to the local profile file when the proxy is stopped.
+- Never prints the profile secret.
+
+### `ocx telemetry profile connect`
+
+Usage: `ocx telemetry profile connect --handle <handle> [--name <display name>] [--avatar <colour>] [--json]`
+
+Create an opt-in public leaderboard profile.
+
+State-changing: yes. JSON mode: `envelope`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--handle` | string | Public handle: 3 to 24 lowercase letters, digits or hyphens. |
+| `--name` | string | Public display name; defaults to the handle. |
+| `--avatar` | string | Avatar colour from the fixed palette; default blue. |
+| `--json` | boolean | Emit the connected profile as JSON. |
+
+- Requires an interactive human terminal and anonymous telemetry turned on, prints the public-profile disclosure, and asks for confirmation (default no).
+- Refuses with agent_consent_required when agent-driven and with tty_required when non-interactive or running under OCX_SERVICE.
+
+### `ocx telemetry profile disconnect`
+
+Usage: `ocx telemetry profile disconnect [--json]`
+
+Delete the public leaderboard profile and all its data on the server.
+
+State-changing: yes. JSON mode: `envelope`.
+
+| Method | Route |
+|---|---|
+| DELETE | `/api/telemetry/profile` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the disconnect outcome as JSON. |
+
+- Always permitted, including in agent-driven sessions and while anonymous telemetry is off.
+- Uses the running proxy when available and otherwise deletes directly; an unreachable telemetry service leaves the deletion pending for the proxy to retry.
