@@ -150,6 +150,7 @@ COPY --from=build --chown=bun:bun /tmp/opencodex-src/package.json ./package.json
 COPY --from=build --chown=bun:bun /tmp/opencodex-src/bun.lock ./bun.lock
 COPY --from=build --chown=bun:bun /tmp/opencodex-src/node_modules ./node_modules
 COPY --from=build --chown=bun:bun /tmp/opencodex-src/src ./src
+COPY --from=build --chown=bun:bun /tmp/opencodex-src/data/providers ./data/providers
 COPY --from=build --chown=bun:bun /tmp/opencodex-src/gui/dist ./gui/dist
 COPY --from=build --chown=bun:bun /tmp/opencodex-src/bin ./bin
 COPY --from=build --chown=bun:bun /tmp/opencodex-src/docker ./docker
