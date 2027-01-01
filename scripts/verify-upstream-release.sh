@@ -193,10 +193,14 @@ npm_version="$(node -p "require('${tmp}/npm/package/package.json').version")"
 # tarball ships but the tag does not track must be build artifacts — npm
 # packages gui/dist and src/generated are generated at publish time, and this
 # packaging Dockerfile regenerates both itself, so their absence from the tag
-# is expected; native/ocx-child/SHA256SUMS is generated at publish time too
-# and is verified against the GitHub release below. Anything else fail-closes.
+# is expected; native/ocx-child/SHA256SUMS is verified against the GitHub release.
+# Validate the npm-only native set and update contract separately. They do not
+# enter the source-build image. Any unexpected tarball-only entry still fails.
 bad=""
 child_manifest=""
+if ! tar -tzf "${tmp}/npm.tgz" > "${tmp}/npm-entries"; then
+  die "cannot list npm tarball for ${VERSION}"
+fi
 while IFS= read -r rel; do
   [ -n "${rel}" ] || continue
   [ "${rel}" = "package.json" ] && continue
@@ -206,14 +210,58 @@ while IFS= read -r rel; do
       # Publish-time ocx-child digest manifest: verified against the GitHub
       # release below instead of failing here (see header).
       native/ocx-child/SHA256SUMS) child_manifest="${tmp}/npm/package/${rel}"; continue ;;
+      native/native-set.json|native/ocx_core.wasm|update-contract.json) continue ;;
       *) bad="${bad} ${rel}(missing from tag)" ;;
     esac
   elif ! cmp -s "${tmp}/npm/package/${rel}" "${tree}/${rel}"; then
     bad="${bad} ${rel}(differs)"
   fi
-done < <(tar -tzf "${tmp}/npm.tgz" | awk '$0 !~ /\/$/ {sub(/^package\//, ""); print}')
+done < <(awk '$0 !~ /\/$/ {sub(/^package\//, ""); print}' "${tmp}/npm-entries")
 
 [ -z "${bad}" ] || die "npm tarball ${VERSION} is not the tag v${VERSION}:${bad}"
+
+cat > "${tmp}/verify-generated.cjs" <<'JS'
+const fs = require('node:fs');
+const { createHash } = require('node:crypto');
+const { join } = require('node:path');
+const [root, entriesFile, tagPkg, version, commit] = process.argv.slice(2);
+const paths = ['native/native-set.json', 'native/ocx_core.wasm', 'update-contract.json'];
+const read = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
+const files = read(tagPkg).files || [];
+const entries = fs.readFileSync(entriesFile, 'utf8').split('\n');
+const counts = paths.map(p => entries.filter(e => e === `package/${p}`).length);
+if (!paths.some(p => files.includes(p)) && counts.every(n => n === 0)) process.exit(0);
+const check = (ok, message) => { if (!ok) throw new Error(message); };
+check(counts.every((n, i) => n === 1 && fs.lstatSync(join(root, paths[i])).isFile()),
+  'incomplete generated release artifacts, duplicate entries or non-regular file');
+check(read(join(root, 'package.json')).gitHead === commit, 'generated release artifacts require matching npm gitHead');
+const [manifestPath, wasmPath, contractPath] = paths.map(p => join(root, p));
+const manifest = read(manifestPath);
+check(manifest.schemaVersion === 1 && manifest.version === version && manifest.commit === commit &&
+  Array.isArray(manifest.artifacts) && manifest.artifacts.length === 1, 'invalid native set identity or artifact count');
+const [core] = manifest.artifacts;
+check(core.id === 'core-wasm' && core.path === paths[1] && core.abi === 1 && core.need === 'required' &&
+  /^[0-9a-f]{64}$/.test(core.sha256), 'invalid core WASM manifest entry');
+const wasm = fs.readFileSync(wasmPath);
+check(wasm.length === core.size && createHash('sha256').update(wasm).digest('hex') === core.sha256,
+  'core WASM size or digest does not match the manifest');
+check(wasm.subarray(0, 8).toString('hex') === '0061736d01000000', 'invalid core WASM header');
+const contract = read(contractPath);
+check(contract.schema === 1 && contract.version === version && contract.buildSha === commit,
+  'invalid update contract identity');
+const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const seq = value => Number.isSafeInteger(value) && value > 0;
+check(Array.isArray(contract.engines) && contract.engines.length === 1 && contract.engines[0] === 'ts' &&
+  contract.rollbackFloor === null && record(contract.reads) && record(contract.writes), 'invalid update contract format');
+const fmt = Object.entries(contract.reads);
+check(fmt.length > 0 && fmt.length === Object.keys(contract.writes).length &&
+  fmt.every(([key, range]) => Array.isArray(range) && range.length === 2 && range.every(seq) &&
+    Object.hasOwn(contract.writes, key) && seq(contract.writes[key]) &&
+    range[0] <= contract.writes[key] && contract.writes[key] <= range[1]), 'invalid update contract format ranges');
+console.log('verified npm-only native set and update contract');
+JS
+node "${tmp}/verify-generated.cjs" "${tmp}/npm/package" "${tmp}/npm-entries" "${tree}/package.json" "${VERSION}" "${COMMIT}" \
+  || die "invalid generated npm release artifacts for ${VERSION}"
 
 # The publish-time ocx-child manifest is checked against the release it came
 # from: presence in the tarball, exact build set, and per-binary digests.
