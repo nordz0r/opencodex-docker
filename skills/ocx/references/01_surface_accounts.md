@@ -8,11 +8,11 @@
 Use these declarations to choose a task, then check its flags and authority before execution.
 Non-mutating probes may still contact providers, consume quota or refresh caches.
 
-Declared capabilities: 42.
+Declared capabilities: 80.
 
 ### `ocx account login`
 
-Usage: `ocx account login <provider> [--id <account-id>] [--reauth] [--device] [--method <builder-id|google|github>] [--code -] [--no-wait] [--open-browser <on|off>] [--add-account <on|off>] [--json]`
+Usage: `ocx account login <provider> [--id <account-id>] [--reauth] [--device] [--method <builder-id|google|github>] [--code -] [--no-wait] [--open-browser <on|off>] [--add-account <on|off>] [--accept-antigravity-risk] [--json]`
 
 Log in to an OAuth provider; Kiro can add a native device account.
 
@@ -31,38 +31,62 @@ State-changing: yes. JSON mode: `payload`.
 |---|---|---|
 | `--id` | string | Account ID; provider OAuth requires --reauth when supplied. |
 | `--reauth` | boolean | Reauthenticate an existing account. |
-| `--device` | boolean | Codex device flow; accepted for already-device-native kimi, nous and github-copilot. |
+| `--device` | boolean | Codex device flow or xAI device authorization; a no-op for already-device-native kimi, nous and github-copilot. |
 | `--method` | string | Kiro only: builder-id, google or github; add-only and incompatible with --reauth, --id, --device or --code. |
 | `--code` | string | Use - to read authorization material from stdin. |
 | `--no-wait` | boolean | Return after flow start. |
-| `--json` | boolean | Emit the command result as JSON. |
+| `--json` | boolean | Emit the command result as JSON; xAI --device requires --no-wait. |
 | `--open-browser` | string | on or off for browser-capable login; rejected for explicit/native device flows. |
 | `--add-account` | string | Fresh generic OAuth login only: on forces a fresh flow, off permits existing import preference. Not supported with reauth/Codex/Kiro method. |
+| `--accept-antigravity-risk` | boolean | google-antigravity only: accept the Google account-ban risk without the interactive y/N prompt. |
 
 - openai, codex and chatgpt address the Codex pool. Native main uses the separate account main reauth flow.
+- google-antigravity (login and reauth) prints an account-ban warning and needs a y answer on a terminal or --accept-antigravity-risk; otherwise it is refused before any request. Agent-driven runs are refused even with the flag (AGENTS_INSTALL.md).
 - Login is a human authorization handoff. Codes, verification material and credentials must not be copied into agent transcripts. Legacy argv code input warns about exposure; use stdin.
 - No --live flag is implemented. Provider OAuth --id requires --reauth; --method is Kiro add-only.
 - Omitted options preserve each flow's existing defaults. Explicit browser flags are refused for Codex device, known native-device providers and native Kiro method; add-account is refused for reauth/Codex/Kiro method.
 - Start/code/poll are pinned; human verification remains required. Only public handoff/flow/state fields are printed. Completed-but-validation/catalog-pending outcomes remain visible and nonzero.
 
+### `ocx account low-quota-events`
+
+Usage: `ocx account low-quota-events [--limit N] [--json]`
+
+Show recent Codex low-quota notifications and pause saves, newest first.
+
+State-changing: no. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/codex-auth/low-quota-events` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--limit` | number | Non-negative integer. Defaults to 20, capped at 100. |
+| `--json` | boolean | Emit the events array in an object. |
+
+- Reads only the running proxy's in-memory ledger. No provider is contacted.
+
 ### `ocx account history`
 
-Usage: `ocx account history openai <pool-account-id> [--limit <1-200>] [--json]`
+Usage: `ocx account history openai <pool-account-id> [--limit <1-200>] [--json] | ocx account history openai --pool-windows [--json]`
 
-Cached quota observations for one stored Codex pool account.
+Cached quota observations for one stored Codex pool account or the read-only pool-window diagnostic.
 
 State-changing: no. JSON mode: `payload`.
 
 | Method | Route |
 |---|---|
 | GET | `/api/codex-auth/quota/history` |
+| GET | `/api/codex-auth/quota/pool-windows` |
 
 | Flag | Value | Meaning |
 |---|---|---|
-| `--json` | boolean | Emit the bounded observation history. |
+| `--json` | boolean | Emit the bounded observation history or pool-window diagnostic. |
 | `--limit` | number | Return the newest 1 to 200 observations. |
+| `--pool-windows` | boolean | Read the cached pool-wide five-hour window diagnostic without an account id. |
 
-- Use account history openai <pool-account-id>. Reads cached observations only; no refresh or warmup. Native main is not included.
+- Use account history openai <pool-account-id> for one account, or account history openai --pool-windows for the pool diagnostic. Reads cached observations only; no refresh, warmup, timer or synthetic activation. Native main is not included.
+- The pool diagnostic uses fresh current-generation shared five-hour windows with known weekly headroom, reports stale, missing, weekly-blocked and unknown rows separately, and labels the spacing target hypothetical without proposing an activation time.
 
 ### `ocx account main reauth`
 
@@ -93,7 +117,7 @@ State-changing: yes. JSON mode: `payload`.
 
 Usage: `ocx account list [provider] [--all] [--quota [--refresh]] [--json]`
 
-List live Codex, OAuth and API-key accounts with optional quota observations.
+List live Codex, OAuth and API-key accounts with account and pool circuits and optional quota readings.
 
 State-changing: no. JSON mode: `envelope`.
 
@@ -112,8 +136,119 @@ State-changing: no. JSON mode: `envelope`.
 | `--refresh` | boolean | With --quota, bypass quota cache; otherwise has no effect. |
 | `--json` | boolean | Emit the command result as JSON. |
 
-- Omitting provider discovers OAuth providers and includes configured families. JSON is {accounts,notes}, not a raw server account array.
+- When reported, circuitState is closed, open or half-open. Missing evidence is unknown.
+- Omitting provider discovers OAuth providers and includes configured families. JSON includes accounts, notes and optional pools with provider, kind, circuitState and accountCircuitStates. The same roster requests carry the pool observations.
 - Default listing is observational. --quota can probe provider quotas; --refresh is only acted on together with --quota. A refresh observation is not pending-account validation consent.
+
+### `ocx account agy`
+
+Usage: `ocx account agy [status|list] [--provider <id>] [--refresh] [--json] | add [name] | login <name|default> | use <name|default> | remove <name>`
+
+Register and select a host-local Antigravity ACP sign-in.
+
+State-changing: yes. JSON mode: `none`.
+
+Drives no management route.
+
+- Without an action it runs status. Add, login, use and remove run on this machine and send no management request. An omitted name becomes the next free account-N. Add opens agy's interactive login. Login signs in again to an existing account and keeps its CLI data and pool place. The old login stays until the new one completes. Use sets the starting account for new ACP turns; accountPoolStrategy on the provider decides when another account serves. Remove deletes a named local profile. Removing the selected profile restores the default.
+
+### `ocx account agy status`
+
+Usage: `ocx account agy status [--provider <id>] [--refresh] [--json]`
+
+Show quota, strategy, accounts in use and cooldowns of the Antigravity CLI accounts.
+
+State-changing: no. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/antigravity-acp/accounts` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--provider` | string | Provider whose strategy, proxy and polling settings apply; defaults to antigravity-acp. |
+| `--refresh` | boolean | Read quota again through the Antigravity CLI and wait for it. |
+| `--json` | boolean | Emit the proxy's account, quota and cooldown report. |
+
+- Needs a running proxy on this machine, on macOS or Linux; a Remote Link Child refuses it. Without --refresh a slow first reading prints as checking.
+
+### `ocx account agy list`
+
+Usage: `ocx account agy list [--provider <id>] [--refresh] [--json]`
+
+List the Antigravity CLI accounts; names only when no local proxy can answer.
+
+State-changing: no. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/antigravity-acp/accounts` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--provider` | string | Same as account agy status. |
+| `--refresh` | boolean | Same as account agy status. |
+| `--json` | boolean | Emit the proxy's report, or source: local with names, the selected account and signed-out ones. |
+
+- Prints the same report as status. When no local proxy can answer, also on a connected client or Remote Link Child, it reads the names on this machine and says so on stderr.
+
+### `ocx account quota`
+
+Usage: `ocx account quota [provider] [--refresh] [--json]`
+
+Show unified quota readings for all providers or one provider.
+
+State-changing: no. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/providers` |
+| GET | `/api/unified-quotas` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--refresh` | boolean | Refresh provider reports globally before filtering the output. |
+| `--json` | boolean | Emit the ocx.unified-quotas/1 snapshot. |
+
+- Passive by default. A named provider must be configured and enabled. A Remote Link Child reads from Home and refuses refresh.
+
+### `ocx account diagnostics`
+
+Usage: `ocx account diagnostics <provider> [--json]`
+
+Explain eligibility, cooldowns, in-flight work and last refresh for OAuth accounts.
+
+State-changing: no. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/oauth/accounts/diagnostics` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit OAuth account diagnostics and eligible models. |
+
+- Passive OAuth-only read on the running proxy.
+
+### `ocx account failover`
+
+Usage: `ocx account failover openai [status|<0-20>] [--json]`
+
+Read or set how many consecutive transient failures move new sessions to another Codex account.
+
+State-changing: yes. JSON mode: `envelope`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/pool/settings` |
+| PUT | `/api/pool/settings` |
+| GET | `/api/codex-auth/active` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit upstreamFailoverThreshold and whether failover is enabled. |
+
+- Omit the value to read it. A Remote Link Child can read the Home threshold but cannot change it. A write applies to the running proxy at once, is saved, and is confirmed by reading it back. 0 turns failover off; the default is 3.
 
 ### `ocx account import-orca`
 
@@ -159,27 +294,21 @@ State-changing: yes. JSON mode: `envelope`.
 
 ### `ocx account grok-reset-coupons`
 
-Usage: `ocx account grok-reset-coupons [account-id] [--consume --yes [--token-id <token-id>] [--operation-id <uuid>]] [--json]`
+Usage: `ocx account grok-reset-coupons [<account-id>] [--json]`
 
-Inspect or redeem Grok billing reset coupons; redemption is journaled and idempotent.
+Inspect Grok reset coupons. Redeem coupons in the OCX dashboard.
 
-State-changing: yes. JSON mode: `payload`.
+State-changing: no. JSON mode: `payload`.
 
 | Method | Route |
 |---|---|
 | GET | `/api/grok/reset-coupons` |
-| POST | `/api/grok/reset-coupons/consume` |
 
 | Flag | Value | Meaning |
 |---|---|---|
-| `--consume` | boolean | Redeem one reset coupon; requires --yes. |
-| `--yes` | boolean | Explicit confirmation required by --consume. |
-| `--token-id` | string | Redeem a specific reset token instead of the default selection. |
-| `--operation-id` | string | UUIDv4 making a redemption idempotent: retries replay the journaled outcome. |
-| `--json` | boolean | Emit the coupon list or redemption result as JSON. |
+| `--json` | boolean | Emit the coupon inventory as JSON. |
 
-- Without --consume this is a read: remaining coupons and their validity windows.
-- The operation is journaled before the upstream call, so retrying the same --operation-id replays the recorded outcome instead of spending a second coupon.
+- Omit the account ID to inspect the selected xAI account. To redeem, open the account’s ticket badge under Providers > xAI Grok > Accounts in the dashboard.
 
 ### `ocx account pause`
 
@@ -206,7 +335,7 @@ State-changing: yes. JSON mode: `envelope`.
 
 ### `ocx account resume`
 
-Usage: `ocx account resume <provider> <account-id|alias|main> [--json]`
+Usage: `ocx account resume <provider> <account-id|alias|main> [--if-healthy] [--json]`
 
 Return a paused account to a Codex, Anthropic, generic OAuth or API-key pool.
 
@@ -223,6 +352,7 @@ State-changing: yes. JSON mode: `envelope`.
 
 | Flag | Value | Meaning |
 |---|---|---|
+| `--if-healthy` | boolean | Resume only after a fresh account-bound health read succeeds; Codex and Anthropic pools. |
 | `--json` | boolean | Emit the resume result as JSON. |
 
 ### `ocx account pause-exhausted`
@@ -243,50 +373,9 @@ State-changing: yes. JSON mode: `envelope`.
 
 - Only Codex account pools are supported. Refreshes quota and may partially fail; nonzero failedAccountCount exits 1 and sets ok:false.
 
-### `ocx account strategy`
-
-Usage: `ocx account strategy <provider> [quota|round-robin|fill-first|least-loaded|reset-first] [--json]`
-
-Show or set how an account pool picks the next account.
-
-State-changing: yes. JSON mode: `envelope`.
-
-| Method | Route |
-|---|---|
-| GET | `/api/pool/settings` |
-| PUT | `/api/pool/settings` |
-
-| Flag | Value | Meaning |
-|---|---|---|
-| `--json` | boolean | Emit the applied strategy and sticky limit as JSON. |
-
-- A bare invocation reads and never writes.
-- The APPLIED value is echoed, not the requested one, so a server-side normalization stays visible.
-- Values are not re-validated in the CLI: the server owns the strategy names and the 1-100 sticky bound.
-- One route answers for every pool kind and declares which fields that kind honours in `supported`, so an unsupported field is a stated null rather than an absence. `anthropic` alone carries `quotaWindow`. Generic-provider settings steer selection only while `pool.kernel` is on. The legacy per-pool paths still work and are unchanged.
-
-### `ocx account sticky`
-
-Usage: `ocx account sticky <provider> [1-100] [--json]`
-
-Show or set how many consecutive requests stay on one account.
-
-State-changing: yes. JSON mode: `envelope`.
-
-| Method | Route |
-|---|---|
-| GET | `/api/pool/settings` |
-| PUT | `/api/pool/settings` |
-
-| Flag | Value | Meaning |
-|---|---|---|
-| `--json` | boolean | Emit the applied strategy and sticky limit as JSON. |
-
-- Only meaningful under the sticky-capable strategies; the pool strategy is the other half of this setting.
-
 ### `ocx account routes`
 
-Usage: `ocx account routes anthropic [--file <json-file>|--clear] [--json]`
+Usage: `ocx account routes <anthropic|anthropic2> [--file <json-file>|--clear] [--json]`
 
 Read, replace, or clear Anthropic OAuth model account routes.
 
@@ -303,33 +392,52 @@ State-changing: yes. JSON mode: `payload`.
 | `--clear` | boolean | Remove the stored routes. |
 | `--json` | boolean | Emit the unified settings response as JSON. |
 
-- Only anthropic is supported. Omitted --file/--clear reads. --clear sends routes:null; file and clear are mutually exclusive. The local JSON file must be a regular file of at most 64 KiB; the server validates its route array.
+- Both Anthropic instances are supported. Omitted --file/--clear reads. --clear sends routes:null; file and clear are mutually exclusive. The local JSON file must be a regular file of at most 64 KiB; the server validates its route array.
 
 ### `ocx account auto-switch`
 
 Usage: `ocx account auto-switch <provider> <status|on|off|threshold <0-100>|inherit> [--account <id>] [--json]`
 
-Show or set the usage percentage at which a pool moves to another account.
+Read or set pool or per-account usage thresholds.
 
 State-changing: yes. JSON mode: `envelope`.
 
 | Method | Route |
 |---|---|
+| GET | `/api/pool/settings` |
+| PUT | `/api/pool/settings` |
 | GET | `/api/codex-auth/active` |
 | PUT | `/api/codex-auth/auto-switch` |
-| GET | `/api/oauth/accounts/pool` |
-| PUT | `/api/oauth/accounts/pool` |
 | GET | `/api/oauth/accounts` |
 | PUT | `/api/oauth/accounts/auto-switch` |
 | GET | `/api/codex-auth/accounts` |
 
 | Flag | Value | Meaning |
 |---|---|---|
-| `--json` | boolean | Emit the stored threshold and whether it is applied. |
-| `--account` | string | Per-account scope for openai or anthropic; openai resolves main/exact ID/unambiguous alias from the selected runtime. |
+| `--json` | boolean | Report the threshold settings. For generic OAuth, enabled means the kernel is on and the stored threshold is positive. |
+| `--account` | string | Per-account scope for openai, anthropic or anthropic2; openai resolves main/exact ID/unambiguous alias from the selected runtime. |
 
-- Without --account the existing pool-wide operation remains. OpenAI per-account status reads override plus effective threshold; on writes80, off0, inherit null, threshold a validated0–100 integer.
+- Without --account, OpenAI and generic OAuth use the pool policy. A Remote Link Child can read OpenAI pool status only. Anthropic requires --account. Account status reports the override and effective threshold. Use on for 80, off for 0, inherit to clear, or threshold N for 0–100.
+- Generic OAuth uses the threshold only for proactive fill-first selection with the pool kernel on. An unset threshold defaults to 80%. A configured threshold does not guarantee an account switch.
 - New OpenAI policy writes require successful unambiguous roster evidence and never fall back to a raw unresolved selector. These are routing thresholds, not pool enablement or paid-credit permission.
+
+### `ocx account reset-affinity`
+
+Usage: `ocx account reset-affinity <anthropic|anthropic2> [--json]`
+
+Confirm a provider-wide Anthropic session-affinity reset.
+
+State-changing: yes. JSON mode: `envelope`.
+
+| Method | Route |
+|---|---|
+| PUT | `/api/oauth/accounts/affinity-reset` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the confirmed reset or failure receipt. |
+
+- Clears all provider session bindings, including bindings formed after an earlier failed reset. Works with an empty roster; never selects or resumes an account. Sends once and requires an explicit durable confirmation.
 
 ### `ocx account preserve-signed-in`
 
@@ -457,7 +565,7 @@ State-changing: yes. JSON mode: `envelope`.
 
 Usage: `ocx account priority <provider> <account-id|alias|main> [<-100..100|first|earlier|normal|later|last|reset>] [--json]`
 
-Read or change Codex account selection order.
+Read or change Codex or Anthropic OAuth account selection order.
 
 State-changing: yes. JSON mode: `envelope`.
 
@@ -466,12 +574,14 @@ State-changing: yes. JSON mode: `envelope`.
 | GET | `/api/codex-auth/accounts` |
 | GET | `/api/codex-auth/active` |
 | PUT | `/api/codex-auth/accounts/priority` |
+| GET | `/api/oauth/accounts` |
+| PUT | `/api/oauth/accounts/priority` |
 
 | Flag | Value | Meaning |
 |---|---|---|
 | `--json` | boolean | Emit the normalized priority and named preset. |
 
-- Only Codex pools support selection order. Omitting the value reads; reset sends null. Every write releases any manual pin, even if the value is unchanged; running threads retain their account until drained.
+- Codex and Anthropic OAuth pools support selection order. Omitting the value reads; reset sends null. Every Codex write releases any manual pin, even if the value is unchanged; running threads retain their account until drained.
 
 ### `ocx account clear-cooldown`
 
@@ -538,9 +648,28 @@ State-changing: yes. JSON mode: `envelope`.
 
 - API-key providers only. Requires non-TTY stdin and reads one secret line; never put plaintext keys in command arguments or agent transcripts. This imports an upstream credential, not an OpenCodex access-key creation workflow.
 
+### `ocx account probe`
+
+Usage: `ocx account probe google-antigravity [<account-id|alias>] [--json]`
+
+Test stored accounts one by one with their own tokens, read-only.
+
+State-changing: no. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/oauth/accounts` |
+| POST | `/api/oauth/accounts/probe` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit per-account status, HTTP code, reason and quota windows. |
+
+- Statuses: ok, paused, token_expired, suspended, verification_required, rate_limited, permission_denied, error. Sends one retrieveUserQuotaSummary request per account with its stored token; paused accounts are skipped without a request, and expired tokens are reported, never refreshed. Only google-antigravity is supported.
+
 ### `ocx account import`
 
-Usage: `ocx account import google-antigravity --format cockpit-tools (--file <path>|--stdin) [--json]`
+Usage: `ocx account import google-antigravity --format cockpit-tools (--file <path>|--stdin) [--accept-antigravity-risk] [--json]`
 
 Import Google Antigravity accounts from a bounded Cockpit Tools document.
 
@@ -555,9 +684,11 @@ State-changing: yes. JSON mode: `envelope`.
 | `--format` | string | Only cockpit-tools is supported. |
 | `--file` | string | Bounded source document; exclusive with --stdin. |
 | `--stdin` | boolean | Read the document from non-TTY stdin. |
+| `--accept-antigravity-risk` | boolean | Accept the Google account-ban risk without the y/N prompt; required with --stdin. |
 | `--json` | boolean | Emit sanitized per-record import outcomes. |
 
 - Human-controlled credential handoff: choose exactly one source. Unsupported providers/formats are refused before source I/O. Partial failures or unsupported records return nonzero; do not echo the document.
+- Prints the Antigravity account-ban warning before reading the source; --file on a terminal asks y/N, otherwise --accept-antigravity-risk is required. Agent-driven runs are refused even with the flag (AGENTS_INSTALL.md).
 
 ### `ocx account reauth`
 
@@ -579,10 +710,10 @@ State-changing: yes. JSON mode: `payload`.
 | Flag | Value | Meaning |
 |---|---|---|
 | `--id` | string | Account identity to reauthenticate. |
-| `--device` | boolean | Codex device login; accepted for already-device-native kimi, nous and github-copilot. |
+| `--device` | boolean | Codex device login or xAI device authorization; a no-op for already-device-native kimi, nous and github-copilot. |
 | `--code` | string | Use - to read the short-lived authorization code from stdin. |
 | `--no-wait` | boolean | Return after starting the flow. |
-| `--json` | boolean | Emit login instructions or completion state. |
+| `--json` | boolean | Emit login instructions or completion state; xAI --device requires --no-wait. |
 | `--open-browser` | string | on or off for browser-capable login; rejected for explicit/native device flows. |
 
 - Alias of account login with --reauth. openai, codex and chatgpt address the pool; native main uses account main reauth. Human completes authorization; keep returned login material out of transcripts. Kiro --method cannot be combined with reauth.
@@ -624,32 +755,29 @@ State-changing: yes. JSON mode: `payload`.
 
 | Flag | Value | Meaning |
 |---|---|---|
-| `--flow` | string | Required for Codex; selects a native Kiro flow when supplied. |
+| `--flow` | string | Required for Codex; selects a native Kiro or xAI flow when supplied. |
 | `--json` | boolean | Emit cancellation receipt. |
 
-- Codex cancellation sends flowId. Other providers send provider; Kiro additionally forwards a supplied flowId.
+- Codex cancellation sends flowId. Other providers send provider; Kiro and xAI additionally forward a supplied flowId.
 
 ### `ocx account reset-credits`
 
-Usage: `ocx account reset-credits <account-id|main> [--consume --yes [--operation-id <uuid>]] [--json]`
+Usage: `ocx account reset-credits <account-id|main> [--confirm-account] [--json]`
 
-Read Codex reset-credit state, or explicitly consume one with operator authorization.
+Inspect Codex reset credits. Redeem credits in the OCX dashboard.
 
-State-changing: yes. JSON mode: `payload`.
+State-changing: no. JSON mode: `payload`.
 
 | Method | Route |
 |---|---|
 | GET | `/api/codex-auth/reset-credits` |
-| POST | `/api/codex-auth/reset-credits/consume` |
 
 | Flag | Value | Meaning |
 |---|---|---|
-| `--consume` | boolean | Spend a reset credit; requires operator intent and --yes. |
-| `--yes` | boolean | Confirm consumption. |
-| `--operation-id` | string | UUIDv4 retry identity; only valid with --consume. |
+| `--confirm-account` | boolean | Inspect the inventory and require a receipt for its current account. |
 | `--json` | boolean | Emit reset-credit state or receipt. |
 
-- A bare invocation reads only. main maps to __main__; reads never consume a credit. This does not control credits-after-limit settings.
+- Inspection, including --confirm-account, works with an admin token. To redeem, open Reset Credits for the account in the dashboard.
 
 ### `ocx account main doctor`
 
@@ -685,9 +813,11 @@ State-changing: no. JSON mode: `payload`.
 |---|---|---|
 | `--json` | boolean | Emit public profile metadata, not stored credentials. |
 
+- Shows each login address, masked unless privacy.maskEmails is false. The address is omitted when the OS credential store or the stored login cannot be read.
+
 ### `ocx account main register`
 
-Usage: `ocx account main register <label> [--json]`
+Usage: `ocx account main register [label] [--json]`
 
 Register the current physical Codex login as an encrypted profile.
 
@@ -702,10 +832,11 @@ State-changing: yes. JSON mode: `payload`.
 | `--json` | boolean | Emit the registration receipt. |
 
 - Captures the current login in the effective CODEX_HOME; it does not start a new login or select a pool account.
+- Without a label a new profile is named account-N and a registered one keeps its label. The receipt carries the login address, masked unless privacy.maskEmails is false.
 
 ### `ocx account main add`
 
-Usage: `ocx account main add <label>`
+Usage: `ocx account main add [label]`
 
 Add a native login profile through a human-operated official Codex login.
 
@@ -718,6 +849,7 @@ State-changing: yes. JSON mode: `none`.
 | POST | `/api/native-main-profiles/stage/finish` |
 | POST | `/api/native-main-profiles/stage/cancel` |
 
+- Without a label the profile is named account-N, using the next free number.
 - Human handoff: runs official Codex login locally in the server-provided restricted staging home, maintains a writer lease and encrypts the result. No --json, --yes or --rollback mode. Cleanup failure requires account main doctor; never expose writer tokens or credential files.
 
 ### `ocx account main reauth status`
@@ -795,7 +927,7 @@ State-changing: yes. JSON mode: `payload`.
 
 ### `ocx account pool`
 
-Usage: `ocx account pool <provider> [--enabled <on|off>] [--threshold <0-100>] [--strategy <name>] [--sticky <1-100>] [--quota-window <five-hour|weekly|max-utilization>] [--json]`
+Usage: `ocx account pool <provider> [--enabled <on|off>] [--threshold <0-100>] [--strategy <name>] [--sticky <1-100>] [--quota-window <five-hour|weekly|max-utilization>] [--native-messages on|off] [--max-concurrent-per-account 1-100|clear] [--cache-affinity auto|session|turn|off] [--failover-threshold 0-20] [--json]`
 
 Read or edit the selected runtime's supported pool policy fields.
 
@@ -808,14 +940,18 @@ State-changing: yes. JSON mode: `envelope`.
 
 | Flag | Value | Meaning |
 |---|---|---|
-| `--enabled` | string | Stored pool preference; unsupported for Codex. Not equivalent to threshold0. |
-| `--threshold` | number | Auto-switch threshold0–100. |
-| `--strategy` | string | Use a strategy supported by this provider kind; reset-first is Codex or generic OAuth, least-loaded is Kiro. |
-| `--sticky` | number | Sticky limit1–100. |
+| `--enabled` | string | Stored pool preference; unsupported for Codex. Independent of threshold 0. |
+| `--threshold` | number | Auto-switch threshold 0–100. |
+| `--strategy` | string | Use a strategy supported by this provider kind; preserve-long-quota is Codex only, reset-first is Codex or generic OAuth, reset-near-weighted is Codex or Anthropic, and least-loaded is Kiro. |
+| `--sticky` | number | Sticky limit 1–100. |
 | `--quota-window` | string | Anthropic only: five-hour, weekly or max-utilization. |
+| `--native-messages` | string | Anthropic native Messages preference, on or off. |
+| `--max-concurrent-per-account` | string | Kiro OAuth concurrent requests per account, 1–100 or clear. |
+| `--cache-affinity` | string | API-key pool affinity, auto, session, turn or off. |
+| `--failover-threshold` | number | Codex consecutive transient failures, 0–20. Default 3, 0 disables. |
 | `--json` | boolean | Emit the validated task result as one JSON document. |
 
-- Reads the target supported-field list before a narrow PUT. Null/unsupported, stored/effective and generic inert policy stay distinct; disabling does not promise that reactive429 rotation stops.
+- Checks supported fields before one narrow PUT and confirms the saved values with a fresh GET. Codex advertises failover through a numeric upstreamFailoverThreshold. Null/unsupported, stored/effective and generic inert policy stay distinct; disabling does not promise that reactive 429 rotation stops.
 - No local classification/defaults are round-tripped into the live target; supported-field reads are not CAS.
 
 ### `ocx account use-remaining`
@@ -900,3 +1036,592 @@ State-changing: no. JSON mode: `envelope`.
 
 - Optional identity is the exact Anthropic account ID. Omission delegates active/fallback account choice to the server, not the Codex alias resolver.
 - This GET can refresh access/status information upstream. Empty grants, unavailable status, pending operation and unavailable journal remain distinct. Consume remains a GUI-session-only human handoff; no session acquisition or retry is performed.
+
+### `ocx account codex-app-server list`
+
+Usage: `ocx account codex-app-server list [--json]`
+
+List Codex (App Server) accounts with labels and sign-in state.
+
+State-changing: no. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/codex-app-server/accounts` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- Needs a standalone proxy on this machine that listens on 127.0.0.1 or ::1. A hub, a connected client and a Remote Link Child refuse it.
+- Shows the login address, masked unless privacy.maskEmails is false. Starts no codex process.
+
+### `ocx account codex-app-server add`
+
+Usage: `ocx account codex-app-server add <name> [--label <text>] [--json]`
+
+Add an isolated Codex (App Server) account.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| POST | `/api/codex-app-server/accounts` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--label` | string | Optional display label, at most 100 characters. |
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- Creates a private CODEX_HOME directory and prints the codex login command for it. A person runs that command.
+
+### `ocx account codex-app-server use`
+
+Usage: `ocx account codex-app-server use <name> [--json]`
+
+Select the Codex (App Server) account for new turns.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| POST | `/api/codex-app-server/accounts` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- Takes exactly one name. OpenCodex never rotates or fails over between ChatGPT sign-ins for this provider.
+
+### `ocx account codex-app-server label`
+
+Usage: `ocx account codex-app-server label <name> <text|-> [--json]`
+
+Set or clear the display label of a Codex (App Server) account.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| POST | `/api/codex-app-server/accounts` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- - clears the label.
+
+### `ocx account codex-app-server remove`
+
+Usage: `ocx account codex-app-server remove <name> --yes [--json]`
+
+Delete a Codex (App Server) account and its sign-in.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/codex-app-server/accounts` |
+| POST | `/api/codex-app-server/accounts` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--yes` | boolean | Confirm deleting the account's sign-in and files. |
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- Reads the list first; an unknown name exits 4 and nothing is sent.
+
+### `ocx account codex-app-server quota`
+
+Usage: `ocx account codex-app-server quota [name] [--json]`
+
+Read the quota of one Codex (App Server) account without a model turn.
+
+State-changing: no. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/codex-app-server/quota` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- Without a name it reads the selected account. Starts the codex CLI briefly. A sign-in or eligibility problem is reported as the status and exits 0.
+
+### `ocx account grok-acp list`
+
+Usage: `ocx account grok-acp list [--json]`
+
+List Grok Build (ACP) accounts with labels and sign-in state.
+
+State-changing: no. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/grok-acp/accounts` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- Needs a standalone proxy on this machine that listens on 127.0.0.1 or ::1. A hub, a connected client and a Remote Link Child refuse it.
+- Also shows where rows of the deprecated cursor-acp provider belong.
+
+### `ocx account grok-acp add`
+
+Usage: `ocx account grok-acp add <name> [--label <text>] [--json]`
+
+Add an isolated Grok Build (ACP) account.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| POST | `/api/grok-acp/accounts` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--label` | string | Optional display label, at most 100 characters. |
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- Creates a private GROK_HOME directory and prints the grok login command for it. A person runs that command.
+
+### `ocx account grok-acp use`
+
+Usage: `ocx account grok-acp use <name|default> [--json]`
+
+Select the Grok Build (ACP) account for new turns.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| POST | `/api/grok-acp/accounts` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- A named account must be signed in first. default is the grok sign-in of this machine.
+
+### `ocx account grok-acp label`
+
+Usage: `ocx account grok-acp label <name|default> <text|-> [--json]`
+
+Set or clear the display label of a Grok Build (ACP) account.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| POST | `/api/grok-acp/accounts` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- - clears the label.
+
+### `ocx account grok-acp remove`
+
+Usage: `ocx account grok-acp remove <name> --yes [--json]`
+
+Delete a Grok Build (ACP) account and its sign-in.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/grok-acp/accounts` |
+| POST | `/api/grok-acp/accounts` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--yes` | boolean | Confirm deleting the account's sign-in and files. |
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- Reads the list first; an unknown name exits 4 and nothing is sent.
+
+### `ocx account grok-acp quota`
+
+Usage: `ocx account grok-acp quota [name|default] [--json]`
+
+Read the quota of one Grok Build (ACP) account without a model turn.
+
+State-changing: no. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/grok-acp/quota` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- Without a name it reads the selected account. Starts the grok CLI briefly. A sign-in or eligibility problem is reported as the status and exits 0.
+
+### `ocx account grok-legacy-oauth status`
+
+Usage: `ocx account grok-legacy-oauth status [--flow <flow-id>] [--json]`
+
+Show xAI Grok (Legacy OAuth) accounts and the running device sign-in.
+
+State-changing: no. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/grok-legacy-oauth/login` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--flow` | string | Sign-in to read; defaults to the newest one. |
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- A pending sign-in includes its URL and code, which are human handoff material.
+
+### `ocx account grok-legacy-oauth login`
+
+Usage: `ocx account grok-legacy-oauth login [--id <account-id>] [--add-account <on|off>] [--no-wait] [--json]`
+
+Sign in to xAI Grok (Legacy OAuth) with a device code.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| POST | `/api/grok-legacy-oauth/login` |
+| GET | `/api/grok-legacy-oauth/login` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--id` | string | Sign in to this existing account again. |
+| `--add-account` | string | on (default) keeps saved accounts that have no account ID; off lets this sign-in replace them. Not with --id. |
+| `--no-wait` | boolean | Return after printing the URL and code. Required with --json. |
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- A person confirms the code in a browser. Keep the URL and code out of agent transcripts. ocx account login grok-legacy-oauth starts the same sign-in through the generic route.
+
+### `ocx account grok-legacy-oauth cancel`
+
+Usage: `ocx account grok-legacy-oauth cancel [--flow <flow-id>] [--json]`
+
+Cancel a running xAI Grok (Legacy OAuth) sign-in or dismiss a failed one.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| POST | `/api/grok-legacy-oauth/login` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--flow` | string | Sign-in to cancel; defaults to the newest one. |
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- cancelled is false when no matching sign-in was running.
+
+### `ocx account grok-legacy-oauth quota`
+
+Usage: `ocx account grok-legacy-oauth quota [--id <account-id>] [--no-monthly-fallback] [--json]`
+
+Read xAI Grok (Legacy OAuth) billing credits without a model turn.
+
+State-changing: no. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/grok-legacy-oauth/quota` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--id` | string | Account to read; defaults to the active one. |
+| `--no-monthly-fallback` | boolean | Report only weekly credits. |
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- An account in Legacy Privacy Mode is reported as not eligible with terminal set to true, and exits 0.
+
+### `ocx account claude-cli list`
+
+Usage: `ocx account claude-cli list [--json]`
+
+List Claude Code (SDK) accounts with identity, last quota, cooldowns and pool settings.
+
+State-changing: no. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/claude-cli/accounts` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- Needs a standalone proxy on this machine that listens on 127.0.0.1 or ::1. A hub, a connected client and a Remote Link Child refuse it.
+
+### `ocx account claude-cli add`
+
+Usage: `ocx account claude-cli add [name] [--label <text>] [--json]`
+
+Add a Claude Code (SDK) account.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| POST | `/api/claude-cli/accounts` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--label` | string | Optional display label, at most 64 characters. |
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- Without a name the account is called account-2, account-3 and so on. Prints the sign-in command, which a person runs.
+
+### `ocx account claude-cli use`
+
+Usage: `ocx account claude-cli use <name|default> [--json]`
+
+Select the Claude Code (SDK) account the pool starts from.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| POST | `/api/claude-cli/accounts` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+### `ocx account claude-cli label`
+
+Usage: `ocx account claude-cli label <name|default> <text|-> [--json]`
+
+Set or clear the display label of a Claude Code (SDK) account.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/claude-cli/accounts` |
+| PUT | `/api/claude-cli/accounts/settings` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- - clears the label. An unknown name exits 4 and nothing is saved.
+
+### `ocx account claude-cli remove`
+
+Usage: `ocx account claude-cli remove <name> --yes [--json]`
+
+Delete a Claude Code (SDK) account with its sign-in and transcripts.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/claude-cli/accounts` |
+| DELETE | `/api/claude-cli/accounts` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--yes` | boolean | Confirm deleting the account's sign-in and files. |
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- Refused with exit 5 while the account serves requests or while a pinned pool uses it.
+
+### `ocx account claude-cli refresh-quota`
+
+Usage: `ocx account claude-cli refresh-quota [name|default] [--json]`
+
+Read identity and quota of one or every Claude Code (SDK) account without a model turn.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| POST | `/api/claude-cli/accounts/refresh-quota` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- A successful reading also clears the account's cooldown. A sign-in problem is reported as the status and exits 0.
+
+### `ocx account claude-cli settings`
+
+Usage: `ocx account claude-cli settings [--strategy <sticky-cache|round-robin|least-used|pinned>] [--delegation-mode <open|local-interactive-only>] [--auto-quota-probe <on|off>] [--json]`
+
+Read or change the Claude Code (SDK) pool strategy, delegation and automatic quota checks.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/claude-cli/accounts` |
+| PUT | `/api/claude-cli/accounts/settings` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--strategy` | string | sticky-cache, round-robin, least-used or pinned. |
+| `--delegation-mode` | string | open, or local-interactive-only to refuse subagents, combos and remote callers. |
+| `--auto-quota-probe` | string | on or off. |
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- Without an option it reads. OCX_CLAUDE_CLI_DELEGATION overrides the saved delegation mode.
+
+### `ocx account vibe-acp list`
+
+Usage: `ocx account vibe-acp list [--json]`
+
+List Mistral Vibe (ACP) accounts with sign-in state, cooldowns and pool settings.
+
+State-changing: no. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/vibe-acp/accounts` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- Needs a standalone proxy on this machine that listens on 127.0.0.1 or ::1. A hub, a connected client and a Remote Link Child refuse it.
+
+### `ocx account vibe-acp add`
+
+Usage: `ocx account vibe-acp add [--label <text>] [--json]`
+
+Add a Mistral Vibe (ACP) account.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| POST | `/api/vibe-acp/accounts` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--label` | string | Optional display label, at most 64 characters. |
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- The name comes from the label, or is account-2, account-3 and so on. Prints the sign-in command, which a person runs.
+
+### `ocx account vibe-acp use`
+
+Usage: `ocx account vibe-acp use <name|default> [--json]`
+
+Select the Mistral Vibe (ACP) account the pool starts from.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| POST | `/api/vibe-acp/accounts` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- Refused with exit 5 while the pool is pinned to another account.
+
+### `ocx account vibe-acp label`
+
+Usage: `ocx account vibe-acp label <name|default> <text|-> [--json]`
+
+Set or clear the display label of a Mistral Vibe (ACP) account.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| POST | `/api/vibe-acp/accounts` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- - clears the label.
+
+### `ocx account vibe-acp clear-cooldown`
+
+Usage: `ocx account vibe-acp clear-cooldown <name|default> [--json]`
+
+Lift the rate-limit cooldown of a Mistral Vibe (ACP) account.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| POST | `/api/vibe-acp/accounts` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+### `ocx account vibe-acp remove`
+
+Usage: `ocx account vibe-acp remove <name> --yes [--json]`
+
+Delete a Mistral Vibe (ACP) account and its sign-in.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/vibe-acp/accounts` |
+| POST | `/api/vibe-acp/accounts` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--yes` | boolean | Confirm deleting the account's sign-in and files. |
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- Removing the pinned account returns the pool to sticky-cache.
+
+### `ocx account vibe-acp settings`
+
+Usage: `ocx account vibe-acp settings [--strategy <sticky-cache|round-robin|least-used|pinned>] [--pinned-profile <name|default|->] [--restrict-to-local-interactive <on|off>] [--json]`
+
+Read or change the Mistral Vibe (ACP) pool strategy, pinned account and delegation.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/vibe-acp/settings` |
+| PUT | `/api/vibe-acp/settings` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--strategy` | string | sticky-cache, round-robin, least-used or pinned. |
+| `--pinned-profile` | string | Account the pinned strategy uses; - clears it. |
+| `--restrict-to-local-interactive` | string | on refuses subagents, combos and remote callers; off allows them. |
+| `--json` | boolean | Emit the proxy's answer as JSON. |
+
+- Without an option it reads. OCX_VIBE_ACP_DELEGATION overrides the saved delegation setting.
+
+### `ocx quota`
+
+Usage: `ocx quota [--provider <id>] [--refresh] [--json]`
+
+Show remaining quota, reset times and status for each provider and account that reports quota.
+
+State-changing: no. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/unified-quotas` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--provider` | string | Show one configured provider id. |
+| `--refresh` | boolean | Refresh provider reports globally before filtering the output. Otherwise show only held readings. |
+| `--json` | boolean | Emit the ocx.unified-quotas/1 payload unchanged. |
+
+- Without --refresh nothing is sent upstream. READ gives the age of each reading.
+- Status is ok, warn at 30% left or less (70% used), critical at 10% left or less (90% used) and exhausted at 0% left (99.5% used), or sign in again, paused, read failed or unknown. A spent credit allowance shows critical when a recent routing check says the provider's single API key can still serve. An open or half-open circuit is named beside it.
+- On a Remote Link Child the Home answers and MACHINE names it; --refresh is refused there. ocx provider quota keeps its own report format.
