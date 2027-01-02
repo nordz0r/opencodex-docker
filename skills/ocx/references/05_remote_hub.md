@@ -10,10 +10,15 @@ answers that are easy to guess wrong.
 [access/remote chapter](01_surface_access-remote.md) are offline discovery.
 `ocx connect status --json` reports the local connection. Before live management,
 run readiness and version checks on the machine serving the management API.
-A connected client's machine listener does not serve ordinary management routes;
-the CLI refuses that target rather than automatically forwarding the operation.
-Run management commands on the hub or use its dashboard (which supports relay).
+A connected Hub client can relay allowlisted account, cached quota and usage reads. The
+local admin token admits the CLI read, and the Hub verifies the enrolled relay credential.
+The relayed dashboard can sign out its own Hub GUI session. Use the Hub dashboard
+directly for other management writes and reads outside the allowlist.
 Local config and local Lab commands still refer to this machine's files.
+`ocx config show --source` explains the local config load. Check `source`,
+`error`, and `warnings` rather than treating exit 0 as validation success;
+it is not a dump of effective live settings on the Home. Use the feature's own
+read command on the intended management host for that question.
 
 Read connection status again after an authorized connect, rotation or disconnect.
 A saved connection, completed catalog transfer, client-file rewrite and healthy
@@ -228,7 +233,7 @@ secret in argv; there is no flag for it and adding one would defeat the design.
 | `ocx connect revoke --admin-token-stdin` | Kill this client's key at the hub — works only while connected |
 | `ocx disconnect [--keep-catalog]` | Restore local state and clear the connection |
 | `ocx gui` | Open the dashboard |
-| `ocx gui pair --origin <browser-origin>` | Issue a pairing grant for a remote browser |
+| `ocx gui pair --origin <browser-origin>` | Issue a pairing grant for a hub browser, or for a loopback browser of a standalone proxy |
 | `ocx hub invite [--json]` | Hub-side: mint a code and print the whole `ocx connect` line for one more machine |
 
 Connect flags: `--clients codex,claude` (which client configs to point at the hub),
@@ -238,8 +243,11 @@ connection when no management port can be opened), `--no-sync` (connect without 
 the catalog), and `--catalog-timeout <seconds>` (1–120 seconds of catalog-transfer
 inactivity before failing; arriving bytes reset the deadline).
 
-`ocx gui pair` refuses an origin that is not in `hub.managementPublicOrigin` or
-`corsAllowOrigins`. Grants are single-use, expire in five minutes, are origin-bound,
+On a hub, `ocx gui pair` refuses an origin that is not in `hub.managementPublicOrigin` or
+`corsAllowOrigins`. On a standalone proxy it accepts only the configured loopback origin or, with a
+`0.0.0.0` or `::` bind, `http://127.0.0.1`, `http://localhost` or `http://[::1]` on the configured port.
+That wildcard pairing works only over a loopback connection (use an SSH tunnel) and lasts five minutes.
+It exists so a human can spend usage resets; an agent must not run it to do that. Grants are single-use, expire in five minutes, are origin-bound,
 stored as digests, and rate-capped at 8/min. They are secrets: do not persist one.
 
 ## Inviting a machine (`ocx hub invite`)
@@ -322,10 +330,103 @@ relinked in between, the sync changes nothing and exits 5 with a JSON `phase` li
 ([04_failure_semantics.md](04_failure_semantics.md#a-pinned-sync-that-refuses-exit-5)).
 
 On the Home, `ocx sync` fans out only after it commits a current catalog. Use `--local-only`
-to suppress propagation and `--json` to inspect Home and Child results. Fan-out never asks a Child
-to restart a Codex app or app-server; use GOAT or `ocx sync --restart-codex` on that Child. Its
-pinned sync can still restart its own OpenCodex client runtime after applying changed Home settings.
+to suppress propagation, `--json` to inspect Home and Child results, and `--child <linkId>`
+(repeatable) to fan out only to those links (the others read `not-selected`). Fan-out asks a Child to
+restart Codex only with `--restart-children` (app-servers) or `--restart-children=codex --yes`: each
+Child is synced first, and its restart, never its sync, is skipped while it relays a model request
+(`restart-skipped:link-active`), on Windows and on `ocx-child`, with exit 6. A Child held by a Child
+operation is skipped as `child-busy`. Its pinned sync can still restart its own OpenCodex client runtime after applying changed Home settings.
 A Child sync already running can continue after the Home times out its local SSH process.
+
+### Checking Children from the Home (`ocx link check`)
+
+`ocx link check --link-id <id>` (repeatable) or `ocx link check --all` runs one observe job on the
+Home (up to three Children at a time). The 60-second limit covers the plan call. The CLI budgets
+120 seconds per group of up to three checks plus a 30-second margin. Queue time can extend the wait
+up to the three-hour job limit. On a Home-initiated link to a full install, the Home runs
+`ocx update --plan` over SSH without changing the install. A POSIX Child older than 2.97.0
+needs one more read-only call for its version (item `owner-action`, reason `legacy-ocx`).
+A Windows Child that old reports the version it sent over the link instead.
+
+For a Home-initiated `ocx-child` on macOS or Linux, the Home reads status over SSH with a 30-second timeout. It records a
+version only if that link's running relay matches the installed release build. A source build or an
+inconclusive check leaves it unknown. Windows `ocx-child` and client-initiated links get no SSH check.
+The command polls the job every 2 s and prints the final `ocx.link.child-job/1` document
+([02_json_shapes.md](02_json_shapes.md#remote-link-child-block-and-job-document)); `--no-wait` prints the
+queued job. One operation runs per link on a running Home: a single-link request for a link another job
+holds answers 409, and in a multi-link job that link's item ends `busy` (`link-operation-in-progress`).
+
+`ocx link status` asks the Home for each row's `child` block. It includes version, update,
+catalog and activity information. An older Home omits the block. A full installation needs a check
+to show an update route. A link recorded as ephemeral shows `ocx-child` and `replant` immediately.
+Its `installedVersion` stays null and `versionSkew` stays unknown. Use the Child's
+`ocx-child status --json` for the build version.
+
+### Operating Children from the Home (`ocx link sync|restart-codex|update`)
+
+Three more verbs run on Home-initiated Children over the same pinned SSH trust and print the same
+`ocx.link.child-job/1` document as `check`. Pick the smallest one that fixes what the operator sees:
+
+- `ocx link sync --link-id <id>` (repeatable, or `--all`) runs the pinned `sync --expect-link` the
+  `ocx sync` fan-out runs, from 2.93.0. Use it when a Child's catalog or settings are behind.
+- `ocx link restart-codex --link-id <id> --yes` restarts the Child's Codex app-servers so a running
+  Codex reloads the catalog (the about-258k context symptom); `--scope codex` also quits and relaunches the
+  desktop app. `ocx link sync --link-id <id> --restart-app-server-only` does the sync and the restart together;
+  `--restart-codex` there needs `--yes`. A restart names exactly one link; `--all` is refused.
+- `ocx link update --link-id <id> --yes` (or `--all --yes`) updates a full install to the Home's
+  version through the Child's own updater, one Child at a time, then resyncs. It needs a Child at
+  2.97.0 or later; older Children report `owner-action` `legacy-ocx` and receive no update command.
+  A macOS Child owned by OpenCodex Desktop has route `desktop-request` only when its own read-only
+  `ocx update --desktop --check --json --version <home>` says its account can replace the app and the
+  published release equals the Home's version; the update then runs that command without `--check`,
+  succeeds only when the restarted OpenCodex answers with the Home's version, and the item carries
+  `desktop` (`outcome`, `artifactSha256`, `runtimeVersion`). Otherwise it stays `owner-action` with
+  the reason (for example `desktop-app-owned`, `desktop-elevation-required`, `desktop-runtime-stale`).
+
+`--yes` confirms that running work may end. A Codex restart ends turns on that Child. Updating
+a full installation restarts OpenCodex and ends the turns relayed for it. Never pass `--yes` or run
+`ocx link update --all` on your own initiative; ask the operator first, because an update cannot be
+taken back from the Home. A restart is withheld while the Home is relaying a model request for that
+Child (`restart-skipped:link-active`, exit 6); try again when the Child is idle. A Child older than 2.69
+is seen as busy only once its response starts for a non-streaming request, so a restart sent while such
+a request is still running can end it.
+
+A link Responses WebSocket that closed while Codex was busy, or a Home that stopped uncleanly, can leave the Child
+held: `ocx link status` shows `child.holds` with each hold's reasons, and restarts are withheld the same way.
+`--ignore-activity` on a one-link `ocx link sync ... --restart-*` or `ocx link restart-codex` restarts past
+that check and ends the running work; `ocx link activity clear --link-id <id>` forgets one link's holds. Both are
+the operator's decision: never pass them on your own initiative, and nothing applies them automatically.
+
+Full Windows installations support `sync` but refuse Codex restarts (`windows-restart`) and
+orchestrated updates (`windows-apply`). Lightweight `ocx-child` installations support sync.
+Local sync ignores the Codex restart flags. A local relay restart leaves Codex running.
+The Home reports a Codex restart as `unsupported`.
+
+On a connected, Home-initiated link to `ocx-child` on macOS or Linux, the same update command
+can replace the managed binary in place (`replant`) at the operator's request. The Home needs a
+verified build for the Child's platform. A busy link normally blocks the update. The Child restarts
+the relay and verifies the running build. On Windows the Home sends no replacement and reports
+`owner-action` (`ocx-child`). Automatic update jobs report `unsupported` and never replant a Child.
+
+The CLI verbs need a Home bound to loopback; on any other Home they exit 1, these operations are not available
+there, and the dashboard has no controls for them. While a job holds a link, `ocx link revoke` on it is refused with 409 `link_operation_in_progress` (it does not wait); while a revoke runs, a job for that link is refused the same way, or its item ends `busy`.
+
+### Automatic catalog fan-out and the Child policy (`ocx link policy`)
+
+On a Home with links, a Home catalog change reaches each eligible Child without anyone running
+`ocx sync`: about 60 s after the change settles, the Home runs the same pinned sync as `ocx link sync`
+(no Codex restart unless `childCodexRestart` enables one) on every connected, Home-initiated Child whose last Home-run sync predates the change. A
+busy Child is synced only when its Codex settings already match the Home and its runtime restarted after that apply; failures back off from 5
+minutes to 6 hours. Automatic jobs show `trigger: "auto"` in the job document.
+
+`ocx link policy` (no flags) reads the knobs: `catalogFanout` (`auto` default, or `manual`),
+`childCodexRestart` (`never` default, or `app-server-when-idle`), `updates` (`auto-when-idle`
+default, `notify`, `off`) and `idleAfterMs` (`--idle-after-minutes <1-60>`, default 10). Changing the
+Child policy needs the operator's request; reading it does not. A `warning: "policy-file-invalid"`
+means fan-out and updates are off; a save keeps unnamed settings off, so re-enabling needs `--catalog-fanout auto` and an `--updates` mode. The fan-out fixes the Child's
+catalog file; a Codex app-server already running there keeps its old list until restarted. This release stores `updates` but starts no automatic update yet.
+A Windows Child is updated by hand only: a stored `auto-when-idle` counts as manual there, and its row says `update.mode: "manual"`
+if the Home knows the platform. It does not, for example, for a link that the Child started.
 
 ## Key rotation is a two-step commit
 

@@ -1,5 +1,15 @@
 # Recipes
 
+OpenAI Batch submissions spend the user's API credit and require `openaiBatch.enabled` to be true. For retrieval only, use a separate read credential and set `"openaiBatchAccess": "read-only"` at the top level. Omit the entire `openaiBatch` object, even if `enabled` is `false`. Including both settings disables Batch on load. Keep the paid key outside the preparation environment. For existing text-only Responses JSONL, prepare `ocx batch review --input FILE --project PROJECT --json` offline and save the receipt. Run `ocx batch approve --input FILE --receipt RECEIPT --project PROJECT --dry-run --json` to check the handoff. For separate UTF-8 text files, preview with `ocx batch submit --model MODEL --prompt "instruction" --file first.txt --file second.txt --dry-run`. The user runs paid commands in their own terminal. Approval uses the active official `openai-apikey` credential from the user's local OpenCodex configuration and requires the user to choose Yes at the default-No prompt. Keep that configuration and key in the operator's separate OS account or environment. With authorized read credentials, use `ocx batch status BATCH_ID --project PROJECT --json` or `ocx batch results BATCH_ID --project PROJECT --json`. Use `ocx batch list --project PROJECT --json` and `--after BATCH_ID` to reconcile an uncertain creation in that project before considering a new submission.
+
+If the user requests a file handoff, use the exact output path they specify.
+
+```sh
+ocx batch submit --model MODEL --prompt "instruction" --file first.txt --file second.txt --dry-run --output FILE --json
+```
+
+The preview needs no configuration, credentials, or network access. It writes the exact UTF-8 JSONL to a new private file, refuses to overwrite an existing file, and reports its SHA-256 digest. For a separate submission using that file, the operator reviews the contents, verifies the digest, and confirms the API project independently. Use the reported `creation.endpoint`, `creation.completion_window`, and `creation.metadata.source` in the batch creation request to retain compatibility with `ocx batch list` in that project. For a normal CLI submission based on the preview command, omit both `--dry-run` and `--output FILE`.
+
 For a short task/target/read-back map, start with [Choose a workflow](../SKILL.md#choose-a-workflow).
 
 Choose a task first with offline root, family and leaf help, then read its generated
@@ -44,27 +54,15 @@ not the same as "not exhausted".
 ## 2. Change pool strategy and sticky limit
 
 ```bash
-ocx account strategy openai --json          # read
-ocx account strategy openai round-robin --json
-ocx account sticky openai 5 --json
-ocx account strategy openai --json
-ocx account sticky openai --json
+ocx account pool openai --json
+ocx account pool openai --strategy round-robin --sticky 5 --json
+ocx account pool anthropic --json
 ```
 
-A bare invocation reads and never writes. The response echoes the **applied** value, not the one
-you sent, because the server normalizes — compare them if you care whether your value survived.
-
-Both pools have these settings, and the same verbs steer both:
-
-```bash
-ocx account strategy anthropic --json
-```
-
-`--json` uses pool-neutral keys (`strategy`, `stickyLimit`) for both, so you do not branch on which
-pool answered.
-
-Values are not validated locally: the server owns the strategy names and the 1–100 sticky bound and
-returns a `reason` you can read.
+Read first. A partial write confirms each requested field in the receipt and a fresh read.
+Use `--native-messages on|off` for Anthropic, `--max-concurrent-per-account 1–100|clear` for Kiro,
+`--cache-affinity auto|session|turn|off` for API keys and `--failover-threshold 0–20` for Codex.
+A zero failover threshold disables switching after transient failures.
 
 ## 3. Trace one conversation end to end
 
@@ -244,6 +242,25 @@ ocx provider edit <name> --upstream-http-version http1.1 --fast on --context-win
 
 `--upstream-http-version -` and `--context-window -` clear their overrides;
 `--fast off` disables Fast. Omitted fields stay unchanged; zero is not a clear.
+
+The same command sets the Google project and location, retry policy, per-model context windows,
+OpenRouter routing, reviewers and Antigravity CLI (ACP) options. Run `ocx help provider edit` for the list.
+Per-model flags repeat and merge. `model=-` removes one entry and a lone `-` clears the map.
+`--transient-retry` and `--openrouter-routing` replace the whole saved object:
+
+```bash
+ocx provider edit <name> --model-context-window model-a=200000 --model-context-window model-b=- --json
+ocx provider edit openrouter --openrouter-routing '{"order":["anthropic"]}' --json
+```
+
+To replace the active API key, have the user pipe it from a source they control. Never put a key in an
+argument. The old key is deleted once the new one is confirmed active, so use `ocx account add-key` when
+both should stay:
+
+```bash
+ocx provider edit <name> --api-key-stdin --json < <human-controlled-key-file>
+```
+
 Read configured pacing rules and separate runtime observations before editing:
 
 ```bash
@@ -433,11 +450,11 @@ the [proxy upgrade, restart, and retry sequence](https://opencodex.me/guides/int
 then fully quit and reopen Aside after its profile files update successfully.
 
 ```bash
-ocx integration client status --client aside --json
-ocx integration client enable --client aside
-ocx integration client disable --client aside --profile 1
-ocx integration client history --client aside --profile 1
-ocx integration client restore --client aside --profile 1 --op <opId>
+ocx client profiles aside --json
+ocx client on aside
+ocx client off aside --profile 1
+ocx client history aside --profile 1
+ocx client restore --client aside --profile 1 --op <opId>
 ```
 
 Read `profiles[]` to find numeric profile IDs. No profile selector means a bulk toggle; an
@@ -477,6 +494,12 @@ ocx models new-arrivals --json
 
 The provider read may report `inherit`; omission of `--provider` selects global
 policy. Recent arrivals show recorded discovery state, not a fresh upstream probe.
+For a missing model, start with `ocx models list --provider <provider> --json`
+for the local view and `ocx models new-arrivals --json` for recorded discoveries.
+If you need to compare the live selection and available catalogue, use
+`ocx models selected <provider> --json`. This may fetch upstream and reconcile
+discovery state; it is not a passive snapshot. An available model is not proof
+that the intended client has synced it or that a completion will succeed.
 
 ## 12. Inspect and dry-run an existing routing profile
 
@@ -652,11 +675,15 @@ not the complete show object. Use actual configured provider/raw model pairs;
 this is the file shape:
 
 ```json
-[{"provider":"example","model":"raw/model","weight":1,"reasoningEfforts":["high"],"modelProfile":"Reasoning tasks","lastResort":false}]
+[{"provider":"example","model":"raw/model","weight":1,"reasoningEfforts":["high"],"modelProfile":"Reasoning tasks","costTier":"low","lastResort":false}]
 ```
 
-Optional target fields are `weight`, `reasoningEfforts`, `modelProfile` and
-`lastResort`. Explicit `false` and order survive. Efforts must be a nonempty unique
+Optional target fields are `weight`, `reasoningEfforts`, `modelProfile`, `costTier`
+and `lastResort`. `costTier` is `low`, `medium`, `high`, or `null` to clear a stored
+tier. `--decision-trust-model-profiles on|off|-` controls the JEV opt-in that promotes
+`modelProfile` notes into trusted `instructions.model_profiles` entries for TypeSafe and
+System One when no built-in profile exists; when enabled, Decisions and the model backend
+use the resolved profile in descriptions instead. Explicit `false` and order survive. Efforts must be a nonempty unique
 list of `low`, `medium`, `high`, `xhigh`, `max`, `ultra`; custom-model empty/none/minimal
 semantics do not apply here. File input follows the same 4 MiB/30-second limits.
 For the requested edit, use:
@@ -674,6 +701,8 @@ values. `--reasoning-effort-mode strict|adaptive` is distinct from
 accepts `on`, `off`, or legacy bare true. To remove an incompatible retained native
 alias, the requested edit must pair `--native-alias off --alias -`. Combo set is
 an upsert without CAS; re-read instead of assuming a concurrent edit was protected.
+`--jev-effort-mode decide|client` sets who owns a JEV combo's wire effort; omission
+preserves it and explicit `decide` clears a saved `client`.
 
 Statistics are observation only and do not run a decision probe:
 
@@ -703,8 +732,14 @@ ocx account pool anthropic --json
 The target's `supported` list decides which fields can be written. Preserve null,
 `enabledEffective`, and optional `inert`: null is not false, stored policy is not
 proof of an available account, and threshold zero is not the pool enable switch.
-OpenAI has no pool `--enabled` or `--quota-window` writer. `reset-first` strategy
-is for OpenAI and generic OAuth pools, never Anthropic; `least-loaded` is Kiro-only. Anthropic pool windows are
+For the OpenAI roster and observed selection, read `ocx account list openai --json`
+separately; the pool policy read does not report which account a bound conversation
+will use. Do not add `--quota --refresh` merely to verify a policy setting.
+OpenAI has no pool `--enabled` or `--quota-window` writer. `reset-first` is for OpenAI
+and generic OAuth pools. `reset-near-weighted` is for Codex and Anthropic pools and
+weights new assignments toward the nearest qualifying weekly reset. Codex-only
+`preserve-long-quota` favors confirmed short-only accounts, then weekly, then monthly
+for new shared-quota assignments. `least-loaded` is Kiro-only. Anthropic pool windows are
 `five-hour`, `weekly`, `max-utilization`. For a requested supported policy edit:
 
 ```bash
@@ -820,11 +855,22 @@ ocx agent sidecar status --json
 ```
 
 System boolean options are `--show-codex-credits`, `--account-picker`,
-`--main-account-hard-lock`, `--ultra-fast-tier`, `--fast-rows`, each on/off.
+`--main-account-hard-lock`, `--ultra-fast-tier`, `--fast-rows`, `--reserve`, each on/off.
+`--reserve` is Luna Reserve compatibility, independent of `--desktop-authless`.
 Credit display does not authorize paid use, and system Ultra Fast is separate
 from provider Fast. New-option writes report only observed task fields;
 Ultra Fast requires the command's same-target GET read-back. Pending catalog,
 unverified read-back or deferred/refused native apply must be reported as such.
+
+For a compaction recovery change, read `compactionRecoveryRevision` first and pass it back:
+
+```bash
+ocx system settings --compaction-recovery off --expected-revision <revision> --json
+```
+
+Exit 5 means recovery changed since that read and nothing was written. Read again
+and check with the operator before retrying. Fallback, Auto speed and retention
+edits keep the parts that were not named, but have no revision check.
 
 For requested injection/sidecar edits, with read-back:
 
@@ -1073,8 +1119,10 @@ ocx link revoke --link-id lnk_0123456789abcdef --force --yes --json
 The link ID is fictional; use the selected actual ID. A successful forced revoke
 reports `remoteCleanup:"skipped"`, derived from force intent. Idempotent not-found
 reports `remoteCleanup:"unverified"`; neither proves a remote disconnect attempt.
-Both can exit 0. Follow the receipt's `ocx disconnect` recovery on the remote
-client when authorized. `--force` requires `--yes`; `--yes` alone is invalid.
+Both can exit 0. Follow the receipt's recovery when authorized: for a full Child,
+`ocx disconnect --expect-link <id>` there (an OpenCodex older than that flag refuses it;
+then `ocx disconnect` only if `ocx connect status --json` shows this link's id or no
+connection); for a lightweight Child, `ocx link recover --link-id <id>` on the Home. `--force` requires `--yes`; `--yes` alone is invalid.
 Ordinary revoke remains unchanged.
 
 ## 25. Follow observed windows without claiming lossless history
@@ -1238,7 +1286,8 @@ establish anything about a newly selected key.
 Audio uses explicit-key admission directly, not the model control. Transcription
 requires one nonempty regular file no larger than 25,000,000 bytes, read within
 30 seconds; multipart is bounded to 32 MiB. Models are gpt-4o-transcribe,
-gpt-4o-mini-transcribe or whisper-1; actual target support still governs acceptance.
+gpt-4o-mini-transcribe, whisper-1, gpt-transcribe or gemini-transcribe-1; actual
+target support still governs acceptance.
 Upload plus response has a 130-second limit and 2 MiB response cap. Only `{text}`
 is returned, including valid empty text, with exact-key redaction; extra fields
 are discarded. Failure leaves stdout empty, prints fixed stderr and exits nonzero;
@@ -1270,8 +1319,8 @@ No matches means none in this observed window, not none in stored history.
 Choose `--jsonl` instead of `--json` only when row-only output is sufficient.
 This command rejects follow/events; use recipe 25 for streaming observations.
 
-Optional selectors are `--model`, `--provider`, `--conversation` (also
-`--conversationId`), `--intercepted-only`, `--min-tok-per-sec`,
+Optional selectors are `--model`, `--provider`, `--conversation`,
+`--intercepted-only`, `--min-tok-per-sec`,
 `--max-tok-per-sec`, and `--protocol-mode`. Model/provider equality ignores case
 and surrounding whitespace and includes resolved/served models and attempts.
 Claude includes Desktop; absent surface is Codex. Status success selects

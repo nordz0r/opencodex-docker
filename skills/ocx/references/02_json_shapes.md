@@ -44,6 +44,7 @@ One row per line. The fields worth branching on:
 | `conversationId` | groups a conversation; also printed as `conv=<id>` in human output |
 | `accountLogLabel` | which account served it (`main`, `p<hex6>`, `o<hex6>`); also printed as `acct=<label>` in human output |
 | `provider` / `model` | what actually served it |
+| `inferenceProvider` | the backend a gateway such as OpenRouter chose, as it names itself in its response (for example `ModelRun`). Recorded only for requests served through the OpenAI Chat adapter behind `/v1/responses` (Codex), so it is absent on native `/v1/chat/completions` and `/v1/messages` rows and when the upstream names none. Also printed as `via=<provider>` in human output |
 | `requestedModel` / `requestedAlias` | what the client asked for |
 | `status` / `durationMs` | outcome |
 | `usageStatus` | `reported`, `estimated`, `unreported`, or `unsupported` |
@@ -115,6 +116,12 @@ appears only under `--quota`.
 
 `paused` and `selected` are independent — a paused-but-selected account still receives requests.
 
+For a local list, optional `pools[]` entries contain `provider`, `kind`, aggregate `circuitState` and
+`accountCircuitStates` keyed by visible ID. Match by provider and ID. A row outside the active pool
+can still carry a cooldown. Older servers and relays may omit this projection.
+
+Each row can carry `circuitState` (`closed`, `open`, `half-open`). Absence means unknown. A closed circuit alone does not guarantee eligibility.
+
 List/current account rows add a validated `health` label and optional `healthAction`
 with locally generated recovery guidance. Raw server summaries/actions are not echoed.
 Codex rows also preserve boolean `creditsAfterLimit` when supplied; absence means
@@ -123,21 +130,47 @@ for `true`. Reading these fields does not grant paid-credit consent.
 
 Empty list results include onboarding commands in `notes`: OAuth/Codex login,
 API-key `account add-key` with human-controlled piped stdin, or global login help.
-Empty `account main list --json` adds `notes` pointing to `account main add <label>`.
+Empty `account main list --json` adds `notes` pointing to `account main register`.
+
+## `ocx account` usage errors
+
+With `--json`, every account subcommand prints a refused command as one object on stdout and exits 2:
+
+```json
+{"ok":false,"code":"invalid_arguments","error":"...","usage":"ocx account ..."}
+```
+
+When the CLI itself finds that a name matches no account, `code` is `"account_not_found"` and the exit code is 4.
+`usage` is optional. For list, quota, diagnostics, low-quota-events, pool, auto-switch and failover,
+management failures include `ok: false`, `error`, `reason`, `hint` and `status`. An HTTP failure includes its status.
+Other account operations can report failures on stderr.
+
+## Stored Codex state and Antigravity CLI accounts
+
+- `account quota [provider] --json` emits the unified quota snapshot. With `--refresh`, provider reports refresh globally before output filtering.
+- `account diagnostics <provider> --json` returns OAuth eligibility, models, cooldowns, last refresh and in-flight work.
+- `account low-quota-events --json` returns `events` newest first, default 20. `--limit` accepts a non-negative integer capped at 100.
+- `account failover openai --json` returns `upstreamFailoverThreshold` and `enabled`, read back from the running proxy.
+- `account agy status --json` returns `strategy`, `selected`, `current` and `accounts[]` with `quota` and
+  `cooldownUntil`. `current` is absent when each turn chooses its account. `quota.accountLabel` is the login address, masked unless
+  `privacy.maskEmails` is `false`, and `quota.planLabel` the plan, when the CLI reports them. `account agy list --json` returns
+  `source: "local"` with `names`, `selected` and `signedOut` only when no local proxy can answer. `accounts[].relogin` is
+  `running` while someone signs in to that account again and `failed` after a dashboard sign-in that did not finish.
+- `account codex-app-server` and `account grok-acp` return `profiles[]` and `selected`; `account claude-cli` and
+  `account vibe-acp` return `accounts[]`, `selected` and the pool settings. `add` also returns `created` and a sign-in
+  command for a person to run. Their `quota` and `refresh-quota` exit 0 with `status` `needs_login` or `not_eligible`
+  when the account cannot be read, so check `status`. A refusal is `{ok: false, code, error, status}` with the proxy's
+  code, for example `profile_pinned`, `local_only` or `codex_app_server_siwc_rotation_blocked`.
+- `account grok-legacy-oauth login --no-wait --json` returns `flowId`, `verificationUri` and `userCode` for a person.
+  `account grok-legacy-oauth quota --json` sets `terminal: true` for an account in Legacy Privacy Mode.
+- `account main list --json` adds `email` to a profile when it can be read. It is masked unless
+  `privacy.maskEmails` is `false`.
 
 ## Pool settings
 
-`ocx account strategy|sticky <provider> --json` returns pool-neutral keys:
-
-```json
-{"ok":true,"provider":"openai","strategy":"quota","stickyLimit":1}
-```
-
-The underlying routes disagree about names — the Codex pool uses `accountPoolStrategy` and
-`accountPoolStickyLimit`, the Anthropic pool uses `strategy` and `stickyLimit` — and the CLI
-normalizes both so you do not branch on which pool answered.
-
-The value returned is the **applied** one after server normalization, not what you sent.
+`ocx account pool <provider> --json` returns the live policy with `kind`, `supported`, `strategy`, `stickyLimit`,
+`autoSwitchThreshold` and provider-specific fields. A numeric `upstreamFailoverThreshold` advertises Codex failover support.
+The CLI checks the write receipt and a fresh read on the same proxy. If confirmation fails, inspect before retrying.
 
 ## `ocx storage cleanup --percent N --json` (preview)
 
@@ -182,6 +215,19 @@ stderr and returns 4/5/1. Do not parse stdout for an error envelope that is not 
 A local save or an accepted update is not proof that a client has reloaded its
 files. Do not automatically repeat a write whose apply or transport outcome is
 uncertain; read back first and preserve the reported limitations.
+
+## Provider key replacement
+
+`ocx provider edit <name> --api-key-stdin --json` returns key IDs and never a key:
+
+```json
+{"success":true,"name":"example","keyId":"1a2b3c4d","active":true,"previousKeyId":"5e6f7a8b","previousKeyRemoved":true}
+```
+
+`previousKeyId: null` on success means there was no other active key. `success: false` exits 1 and adds
+`problem`, one of `key_paused`, `not_active`, `active_unknown`, `previous_unknown` or
+`previous_not_removed`. `active` is `null` when the proxy did not confirm it. Read the stored keys with
+`ocx account list <name>` before you tell the user that an old key is gone.
 
 ## Provider write receipts
 
@@ -319,6 +365,9 @@ fields vary by flow. `flowId`, account identity and device code are different.
 Live OAuth logout returns `{schemaVersion:1, success:true, provider, live:true}`.
 Local logout instead uses `{schemaVersion:1, ok, provider, removed}`, with
 `reason:"not_found"` and exit 4 when absent. Never invent `removed` for live logout.
+A provider whose login serves several rows (`kimi`, `kimi-responses`) adds
+`credentialSlot` and `affectedRows` to both success shapes: the active account
+of that shared login was removed for every listed row.
 
 ## Settings and v2 receipts
 
@@ -336,7 +385,7 @@ replace missing evidence with the requested value. Pending or native apply refus
 can also make the saved result nonzero.
 
 Injection default-sync writes return `{ok, multiAgentGuidanceEnabled,
-syncCodexSubagentDefaults, model, effort, prompt}` with actual normalized values.
+subagentAnyModel, syncCodexSubagentDefaults, model, effort, prompt}` with actual normalized values.
 New sidecar-option writes return `{ok, webSearch|vision, codexWebSearch}`; the selected
 section contains validated public fields only. `codexWebSearch` is `{applied:true}`
 or `{applied:false, reason, retryable}`. An unverified new field is marked as such;
@@ -398,6 +447,41 @@ Disabled Hub observation (outer HTTP 200) instead prints `available:false`, a fi
 activation/Hub reason, `devices:[]`, `runtimes:{}`, `sessions:[]` and exits 1. Inner
 HTTP 409 exits 5 with stderr and no fabricated empty success.
 
+## Remote Link Child block and job document
+
+On a Home, each `ocx link status` row can carry `child`:
+`{homeVersion, runningVersion, installedVersion, installKind, versionSkew, update:{route, reason, observedAt},
+catalog:{state, pulledAt, homeChangedAt}, codex, activity:{idle, inFlight, lastDataEndAt}, activeJob, lastOperation}`.
+For a full installation, `installedVersion`, `installKind` and the fields `update.route`,
+`update.reason` and `update.observedAt` are null until the first observation.
+For a link recorded as ephemeral, `installKind: "ocx-child"`, `update.route: "replant"`
+and `update.reason: "ocx-child"` are available immediately. In this block `installedVersion`
+stays null even if the Home separately verified the relay build. The reported
+`runningVersion` identifies the protocol. Check `buildVersion` in `ocx-child status --json` on the Child.
+`update.mode: "manual"` is present only on a Windows Child while the policy says `auto-when-idle`: it is never updated automatically;
+`runningVersion` is the version the Child sent over the link. `versionSkew` is `same`, `behind`, `ahead` or
+`unknown` (always `unknown` for an `ocx-child`). `catalog.state` is `current` when the Child's last pulled or
+synced catalog has the Home's current etag, `behind` when not and `unknown` without a pull; a pull proves a fetch,
+not that the Child applied it. `activity.idle` means no relayed model turn for 10 minutes; it is false when the
+Home cannot tell. `codex` is null for now. `acpQuota` is present once an `ocx-child` reported its own Antigravity quota:
+`{provider, status, source, detail, groups:[{family, name, informational?, buckets:[{id, window, remainingFraction, resetAtMs?}]}],
+receivedAt, ageMs, fresh}`, aged by the Home's clock (`fresh` for 5 minutes) and never used to choose an account or a route; `null` when this CLI cannot read it. Times are epoch milliseconds except the ISO `observedAt`. The CLI
+drops keys it does not know and reads an unknown enum value as `unknown`.
+
+`ocx link check|update|sync|restart-codex` print an `ocx.link.child-job/1` document:
+`{schema, jobId, op:"observe"|"sync"|"restart-codex"|"update", trigger:"manual"|"auto", restart:"none"|"app-server"|"codex",
+state:"queued"|"running"|"done", createdAt, finishedAt, items}`, each item
+`{linkId, alias, state, reason, hint?, fromVersion?, toVersion?, sync?, restart?, startedAt, finishedAt}`.
+`sync` is `{state:"synced"|"skipped"|"failed"|"timed-out", reason}` for the pinned sync the item ran;
+`restart` is `{requested:"app-server"|"codex", outcome}` with `outcome` `requested` (sent, not confirmed),
+`unsupported` (Windows or `ocx-child`), `not-run` (the sync before it failed) or `skipped` (a relayed request was in
+flight). Item states are `queued` and `running` while the job runs (a `--no-wait` document can carry them), then `succeeded`, `up-to-date`, `busy`, `offline`, `refused`, `owner-action`,
+`unsupported`, `failed` and `uncertain`. Reasons are closed tokens such as `legacy-ocx`, `child-initiated`,
+`ssh-failed`, `link-removed`, `link-operation-in-progress`, `restart-skipped:link-active`,
+`restart-result-unknown`, `post-update-sync-failed`, `rolled-back`, `windows-apply` or `launcher-node-missing`;
+`hint` is operator guidance written by the Home. No remote output is included. The CLI drops keys it does not
+know and keeps an enum value it does not know for display.
+
 ## Maintenance receipts
 
 New storage policy setters return `{ok:true,policy,job:{status}}`. Policy preserves
@@ -443,8 +527,10 @@ Empty series retains metadata. Positive missingMeasurements/truncated makes
 plotted zeros incomplete evidence, not measured zero usage.
 
 `system health --json` is `{status:"ok",service:"opencodex",version,uptime,pid,
-spendLedger}` with uptime in seconds. Ledger fields are ownership held/unheld,
+spendLedger,homeLease}` with uptime in seconds. Ledger fields are ownership held/unheld,
 initialized/configured/degraded booleans, persistFailures and corruptRecords.
+`homeLease` is `{state,writerEpoch,engineSwitchBlocked}` with state held, unheld,
+unsupported or lost. A lost proxy must be restarted. Older proxies omit the field.
 A valid degraded observation can exit 0. Root health is only liveness; neither
 certifies every subsystem healthy.
 
@@ -455,6 +541,19 @@ usage has its existing Hub envelope and rejects caller key-ID selection.
 Rename returns `{id,name,createdAt}` plus allowedProviders/allowedModels when
 present. It returns no plaintext or key prefix; list remains masked. Omitted
 scope fields in the PATCH preserve policy, and rename is not rotation or CAS.
+
+`access key list/get --json` rows, and the key `access key set --json` prints,
+carry `status` (`active`, `disabled`, `expired`), `disabled:true` and
+`expiresAt` when set, and `budgets` when present. Each budget keeps its
+`{id,metric,limit,period,provider?,model?}` and adds `used` (in its metric's
+unit), `unpricedRequests` (usage with no known price, counted as $0),
+`periodStart`/`resetsAt` (ISO, `null` for `total`), `exhausted`,
+`unavailable` (`importing` or `storage`: usage cannot be counted yet, `used`
+is no measurement, and covered requests get the temporary
+`key_budget_usage_unavailable` refusal), and `ambiguous` (earlier usage logged
+as `openai-<name>` for a configured namespace `<name>`, outside `used`). The list
+envelope's dataset-level `budgetHistory` is `complete`, `importing` or
+`incomplete`; while importing, every budget reads `unavailable:"importing"`.
 
 ## Filtered log snapshots
 
@@ -558,3 +657,18 @@ session.updated; close is confirmed/unverified. Success requires actual readines
 and normal closure, with no earlier failure; always inspect the exit code too.
 No key, encoded credential carrier, session ID, raw frame, close reason or tools
 enter this report. It is not a full voice-roundtrip or server lease-release receipt.
+
+## Unified quota
+
+`ocx quota --json` prints `{schema:"ocx.unified-quotas/1",generatedAt,providers[],passiveKeyLimits[]}` unchanged.
+Each provider has `windows[]`, `accounts[]` and optional `creditsUsd` and `circuitState`. A window has `kind`,
+`label` and optional `usedPercent`, `remainingPercent` and `resetAt` (epoch milliseconds). A missing percentage is
+unknown, not zero, and a missing `resetAt` means no known reset time. Compare `updatedAt` before trusting a value: after `--refresh` a provider report can be newer than the
+reading of its active account. Ignore windows with `notInEffect` when judging whether an account can serve.
+`openai-apikey` can carry `extensions.openaiPrepaidBalance`. With `status: "unavailable"` it has a `reason` and no
+amount, so report the balance as unknown and give the user its `billingUrl`.
+
+## Workflow budget
+
+`ocx budget status --json` prints `{roots[],events[]}`, or `{root,events[]}` with `--root`, where `root` is null when
+it is not tracked. `ocx budget clear --root <id> --json` prints `{cleared,root,before}`. An untracked root exits 4.
